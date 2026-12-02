@@ -1003,25 +1003,67 @@ func TestRecoveryProbeConfirmsSlowLoadingLiveDocument(t *testing.T) {
 	}
 }
 
-func TestPostRebuildSupersededNavigationFailureIsIgnored(t *testing.T) {
-	h := newRenderWatchHarness(t)
-	h.r.rebuildStarted()
+func TestPostRebuildNavigationTrackingHandlesSupersededAndChainedFailures(t *testing.T) {
+	t.Run("superseded A failure and stale A success are ignored while B is active", func(t *testing.T) {
+		h := newRenderWatchHarness(t)
+		h.r.rebuildStarted()
 
-	// Replacement controller starts navigation A (100), then B (101) supersedes A.
-	h.r.navigationStarted(100)
-	h.r.navigationStarted(101)
+		h.r.navigationStarted(100)
+		h.r.navigationStarted(101)
 
-	// A's cancelled completion (IsSuccess=false) must NOT trigger another rebuild.
-	if h.r.isCurrentRebuildNavigationFailure(100, true) {
-		t.Fatal("cancelled earlier navigation 100 was treated as a failure of active navigation 101")
-	}
-	// B failing IS treated as a boot failure.
-	if !h.r.isCurrentRebuildNavigationFailure(101, true) {
-		t.Fatal("current navigation 101 failure was ignored")
-	}
-	// Once B succeeds, rebuildInFlight clears and nothing reports failure.
-	h.r.navigationCommitted(h.now)
-	if h.r.isCurrentRebuildNavigationFailure(101, true) {
-		t.Fatal("completed rebuild reported failure")
-	}
+		// A's cancelled completion (IsSuccess=false) must not mark B failed.
+		if h.r.acceptNavigationCompleted(false, nil, 100, true) {
+			t.Fatal("failed navigation 100 was accepted as success")
+		}
+		if h.r.hasFailedRebuildNavigation() {
+			t.Fatal("cancelled earlier navigation 100 marked active navigation 101 failed")
+		}
+
+		// A's stale success must not close B's rebuild either.
+		if h.r.acceptNavigationCompleted(true, nil, 100, true) {
+			t.Fatal("stale navigation 100 success closed rebuild while 101 was active")
+		}
+
+		// B failing marks the rebuild navigation failed.
+		if h.r.acceptNavigationCompleted(false, nil, 101, true) {
+			t.Fatal("failed navigation 101 was accepted as success")
+		}
+		if !h.r.hasFailedRebuildNavigation() {
+			t.Fatal("current navigation 101 failure was not recorded")
+		}
+
+		// Once B succeeds, rebuildInFlight and failure state both clear.
+		if !h.r.acceptNavigationCompleted(true, nil, 101, true) {
+			t.Fatal("current navigation 101 success was rejected")
+		}
+		h.r.navigationCommitted(h.now)
+		if h.r.hasFailedRebuildNavigation() {
+			t.Fatal("completed rebuild still reported failed navigation")
+		}
+	})
+
+	t.Run("A fails, B starts before dispatch, then B also fails -> pending callback still retries B", func(t *testing.T) {
+		h := newRenderWatchHarness(t)
+		h.r.rebuildStarted()
+
+		// A starts and fails -> pending callback would be queued.
+		h.r.navigationStarted(200)
+		h.r.acceptNavigationCompleted(false, nil, 200, true)
+		if !h.r.hasFailedRebuildNavigation() {
+			t.Fatal("navigation 200 failure was not recorded")
+		}
+
+		// Before callback drains, B starts -> clears failure so callback won't kill live B.
+		h.r.navigationStarted(201)
+		if h.r.hasFailedRebuildNavigation() {
+			t.Fatal("starting replacement navigation 201 did not clear earlier failure")
+		}
+
+		// B also fails before callback drains -> failure is set again so the
+		// already-queued callback retries B instead of silently dropping it.
+		h.r.acceptNavigationCompleted(false, nil, 201, true)
+		if !h.r.hasFailedRebuildNavigation() {
+			t.Fatal("chained navigation 201 failure was not recorded for pending retry")
+		}
+	})
 }

@@ -76,89 +76,191 @@ func TestNativeScreenOrErrorHandlesValidUncachedAndEmptyScreens(t *testing.T) {
 
 type darwinRunSpyImpl struct {
 	webviewWindowImpl
-	runs  atomic.Int32
-	shows atomic.Int32
+	parent          *WebviewWindow
+	runs            atomic.Int32
+	shows           atomic.Int32
+	visibleAfterRun atomic.Bool
 }
 
-func (s *darwinRunSpyImpl) run()    { s.runs.Add(1) }
-func (s *darwinRunSpyImpl) show()   { s.shows.Add(1) }
+func (s *darwinRunSpyImpl) run() {
+	s.runs.Add(1)
+	s.visibleAfterRun.Store(!s.parent.options.Hidden)
+}
+func (s *darwinRunSpyImpl) show() {
+	s.shows.Add(1)
+	s.visibleAfterRun.Store(true)
+}
 func (s *darwinRunSpyImpl) on(uint) {}
 
+type activationBlockedApp struct {
+	threadProbeApp
+	waitCalled atomic.Bool
+}
+
+func (a *activationBlockedApp) waitForActivation() {
+	a.waitCalled.Store(true)
+}
+
 // TestMacosRunAndConcurrentShowDoNotDeadlock exercises the real WebviewWindow.Run
-// and Show paths on macOS (both cgo and purego), including synchronous
-// RegisterHook inside the real newWindowImpl AND an overlapping Show() ->
-// InvokeSync(w.Run) executing on the UI thread before impl.run drains.
+// and Show paths on macOS (both cgo and purego): synchronous RegisterHook inside
+// the real newWindowImpl, a single Show on a Hidden window in both race orderings,
+// and a pre-startup Show (ServiceStartup before the native loop activates).
 func TestMacosRunAndConcurrentShowDoNotDeadlock(t *testing.T) {
-	probe := &threadProbeApp{}
-	prevApp := globalApplication
-	globalApplication = &App{impl: probe}
-	t.Cleanup(func() { globalApplication = prevApp })
+	t.Run("show before startup records visibility without blocking activation", func(t *testing.T) {
+		probe := &activationBlockedApp{}
+		prevApp := globalApplication
+		globalApplication = &App{impl: probe, running: false}
+		t.Cleanup(func() { globalApplication = prevApp })
 
-	var spy *darwinRunSpyImpl
-	prevFactory := newWebviewWindowImpl
-	newWebviewWindowImpl = func(w *WebviewWindow) webviewWindowImpl {
-		// Run the real macOS constructor so its synchronous RegisterHook runs
-		// under the exact same locking as production, then wrap run/show so no
-		// live NSApplication loop is required in unit tests.
-		realImpl := newWindowImpl(w)
-		spy = &darwinRunSpyImpl{webviewWindowImpl: realImpl}
-		return spy
-	}
-	t.Cleanup(func() { newWebviewWindowImpl = prevFactory })
-
-	w := &WebviewWindow{
-		eventListeners: make(map[uint][]*WindowEventListener),
-		eventHooks:     make(map[uint][]*WindowEventListener),
-	}
-
-	// Start Run() off the main thread. It queues construction + impl.run onto
-	// the UI thread and waits for the UI queue to drain.
-	runDone := make(chan struct{})
-	go func() {
-		w.Run()
-		close(runDone)
-	}()
-
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		probe.mu.Lock()
-		queued := len(probe.pending)
-		probe.mu.Unlock()
-		if queued > 0 {
-			break
+		w := &WebviewWindow{
+			options:        WebviewWindowOptions{Hidden: true},
+			eventListeners: make(map[uint][]*WindowEventListener),
+			eventHooks:     make(map[uint][]*WindowEventListener),
 		}
-		time.Sleep(time.Millisecond)
-	}
-	// Before the UI turn runs, w.impl must not be published yet so Show()
-	// cannot invoke impl.show() on an uninitialized native window.
-	if w.windowImpl() != nil {
-		t.Fatal("Run published impl before UI-thread initialization")
-	}
+		w.Show()
+		if probe.waitCalled.Load() {
+			t.Fatal("pre-startup Show waited for GTK activation on the main thread")
+		}
+		if w.options.Hidden {
+			t.Fatal("pre-startup Show did not clear Hidden for deferred pendingRun")
+		}
+		if w.windowImpl() != nil {
+			t.Fatal("pre-startup Show initialized impl before app started")
+		}
+	})
 
-	// Simulate Show() running on the UI thread ahead of the queued Run() turn:
-	// it must construct the real macOS impl (including synchronous RegisterHook),
-	// publish w.impl, and run impl.run() once without deadlocking, and the
-	// already-queued Run() turn must then observe w.impl != nil and no-op.
-	probe.onMain.Store(true)
-	w.Show()
-	if w.windowImpl() == nil {
-		t.Fatal("Show on UI thread did not initialize impl")
-	}
-	if len(w.eventHooks) == 0 {
-		t.Fatal("macOS newWindowImpl did not register its navigation hook")
-	}
-	// A second Show now takes the initialized impl.show() path.
-	w.Show()
-	probe.runPending()
+	t.Run("single show wins race ahead of queued run on hidden window", func(t *testing.T) {
+		probe := &threadProbeApp{}
+		prevApp := globalApplication
+		globalApplication = &App{impl: probe, running: true}
+		t.Cleanup(func() { globalApplication = prevApp })
 
-	select {
-	case <-runDone:
-	case <-time.After(2 * time.Second):
-		t.Fatal("Run did not complete after draining UI queue")
-	}
-	if spy.runs.Load() != 1 || spy.shows.Load() != 1 {
-		t.Fatalf("runs=%d shows=%d, want 1 and 1", spy.runs.Load(), spy.shows.Load())
-	}
+		var spy *darwinRunSpyImpl
+		prevFactory := newWebviewWindowImpl
+		newWebviewWindowImpl = func(w *WebviewWindow) webviewWindowImpl {
+			realImpl := newWindowImpl(w)
+			spy = &darwinRunSpyImpl{webviewWindowImpl: realImpl, parent: w}
+			return spy
+		}
+		t.Cleanup(func() { newWebviewWindowImpl = prevFactory })
+
+		w := &WebviewWindow{
+			options:        WebviewWindowOptions{Hidden: true},
+			eventListeners: make(map[uint][]*WindowEventListener),
+			eventHooks:     make(map[uint][]*WindowEventListener),
+		}
+
+		runDone := make(chan struct{})
+		go func() {
+			w.Run()
+			close(runDone)
+		}()
+
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			probe.mu.Lock()
+			queued := len(probe.pending)
+			probe.mu.Unlock()
+			if queued > 0 {
+				break
+			}
+			time.Sleep(time.Millisecond)
+		}
+		if w.windowImpl() != nil {
+			t.Fatal("Run published impl before UI-thread initialization")
+		}
+
+		// Single Show() on UI thread wins ahead of queued Run(): constructs the
+		// real macOS impl (including synchronous RegisterHook) with Hidden=false
+		// so the window is visible without needing a second Show().
+		probe.onMain.Store(true)
+		w.Show()
+		if w.windowImpl() == nil {
+			t.Fatal("Show on UI thread did not initialize impl")
+		}
+		if len(w.eventHooks) == 0 {
+			t.Fatal("macOS newWindowImpl did not register its navigation hook")
+		}
+		probe.runPending()
+
+		select {
+		case <-runDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("Run did not complete after draining UI queue")
+		}
+		if spy.runs.Load() != 1 || !spy.visibleAfterRun.Load() || w.options.Hidden {
+			t.Fatalf("runs=%d visible=%v hidden=%v, want runs=1 visible=true hidden=false",
+				spy.runs.Load(), spy.visibleAfterRun.Load(), w.options.Hidden)
+		}
+	})
+
+	t.Run("run wins race ahead of single show on hidden window", func(t *testing.T) {
+		probe := &threadProbeApp{}
+		prevApp := globalApplication
+		globalApplication = &App{impl: probe, running: true}
+		t.Cleanup(func() { globalApplication = prevApp })
+
+		var spy *darwinRunSpyImpl
+		prevFactory := newWebviewWindowImpl
+		newWebviewWindowImpl = func(w *WebviewWindow) webviewWindowImpl {
+			realImpl := newWindowImpl(w)
+			spy = &darwinRunSpyImpl{webviewWindowImpl: realImpl, parent: w}
+			return spy
+		}
+		t.Cleanup(func() { newWebviewWindowImpl = prevFactory })
+
+		w := &WebviewWindow{
+			options:        WebviewWindowOptions{Hidden: true},
+			eventListeners: make(map[uint][]*WindowEventListener),
+			eventHooks:     make(map[uint][]*WindowEventListener),
+		}
+
+		runDone := make(chan struct{})
+		showDone := make(chan struct{})
+		go func() {
+			w.Run()
+			close(runDone)
+		}()
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			probe.mu.Lock()
+			queued := len(probe.pending)
+			probe.mu.Unlock()
+			if queued > 0 {
+				break
+			}
+			time.Sleep(time.Millisecond)
+		}
+		// Off-thread Show() queues behind Run().
+		go func() {
+			w.Show()
+			close(showDone)
+		}()
+		for time.Now().Before(deadline) {
+			probe.mu.Lock()
+			queued := len(probe.pending)
+			probe.mu.Unlock()
+			if queued >= 2 {
+				break
+			}
+			time.Sleep(time.Millisecond)
+		}
+
+		probe.onMain.Store(true)
+		probe.runPending()
+
+		for _, ch := range []chan struct{}{runDone, showDone} {
+			select {
+			case <-ch:
+			case <-time.After(2 * time.Second):
+				t.Fatal("Run/Show did not complete after draining UI queue")
+			}
+		}
+		if spy.runs.Load() != 1 || spy.shows.Load() != 1 || !spy.visibleAfterRun.Load() || w.options.Hidden {
+			t.Fatalf("runs=%d shows=%d visible=%v hidden=%v, want runs=1 shows=1 visible=true hidden=false",
+				spy.runs.Load(), spy.shows.Load(), spy.visibleAfterRun.Load(), w.options.Hidden)
+		}
+	})
 }
 
 // TestScreenStringsSurviveAutoreleasePool guards against storing autoreleased

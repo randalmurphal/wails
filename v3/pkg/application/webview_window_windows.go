@@ -3019,37 +3019,39 @@ func (w *windowsWebviewWindow) navigationCompleted(
 	if w.renderRecovery.acceptNavigationCompleted(isSuccess, navigationErr, navID, hasNavID) {
 		w.renderNavigationCommitted()
 		w.resetWebviewRecoveryBudget()
-	} else if w.renderRecovery.isCurrentRebuildNavigationFailure(navID, hasNavID) && !w.webviewRecoveryPending && !w.isWindowTearingDown() {
-		// The replacement controller built by rebuildWebViewWithReason failed
-		// its current initial navigation. Retry within maxWebviewRecoveryAttempts
-		// or clear rebuildInFlight on exhaustion so the GDI indicator does not
-		// stay stuck permanently.
-		if w.beginWebviewRecovery() {
-			origin := w.chromium
-			globalApplication.error(
-				"webview2: rebuilt controller navigation failed for window %v; recovery attempt %d of %d",
-				w.parent.id, w.webviewRecoveryAttempts, maxWebviewRecoveryAttempts,
-			)
-			w.webviewRecoveryPending = true
-			go InvokeAsync(func() {
-				defer func() { w.webviewRecoveryPending = false }()
-				// Recheck that this navigation is still the active rebuild
-				// failure in case a superseding navigation started or succeeded
-				// before this queued callback ran.
-				if !w.renderRecovery.isCurrentRebuildNavigationFailure(navID, hasNavID) || (origin != nil && w.chromium != origin) {
-					return
-				}
-				w.rebuildWebViewWithReason("rebuilt controller initial navigation failed")
-			})
-		} else {
-			if w.renderRecovery.rebuildFailed() {
-				w.repaintRenderRecoveryIndicator()
+	} else if w.renderRecovery.hasFailedRebuildNavigation() && !w.webviewRecoveryPending && !w.isWindowTearingDown() {
+		// Queue a single deferred check for the failed rebuild navigation.
+		// Charge the recovery attempt only when the callback runs and sees that
+		// the latest rebuild navigation is STILL failed (not superseded by a
+		// newer navigation or already committed), so a superseded failure never
+		// wastes an attempt and a subsequent failure B still reuses this pending
+		// callback instead of being dropped.
+		origin := w.chromium
+		w.webviewRecoveryPending = true
+		go InvokeAsync(func() {
+			defer func() { w.webviewRecoveryPending = false }()
+			if w.isWindowTearingDown() || (origin != nil && w.chromium != origin) {
+				return
 			}
-			globalApplication.error(
-				"webview2: %d consecutive recovery attempts have not restored the webview; giving up, the window will stay blank until the application restarts",
-				maxWebviewRecoveryAttempts,
-			)
-		}
+			if !w.renderRecovery.hasFailedRebuildNavigation() {
+				return
+			}
+			if w.beginWebviewRecovery() {
+				globalApplication.error(
+					"webview2: rebuilt controller navigation failed for window %v; recovery attempt %d of %d",
+					w.parent.id, w.webviewRecoveryAttempts, maxWebviewRecoveryAttempts,
+				)
+				w.rebuildWebViewWithReason("rebuilt controller initial navigation failed")
+			} else {
+				if w.renderRecovery.rebuildFailed() {
+					w.repaintRenderRecoveryIndicator()
+				}
+				globalApplication.error(
+					"webview2: %d consecutive recovery attempts have not restored the webview; giving up, the window will stay blank until the application restarts",
+					maxWebviewRecoveryAttempts,
+				)
+			}
+		})
 	}
 
 	// Inject runtime core and window-specific flags together so side-effect

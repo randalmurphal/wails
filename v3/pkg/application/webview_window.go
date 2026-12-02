@@ -516,7 +516,11 @@ var newWebviewWindowImpl = func(w *WebviewWindow) webviewWindowImpl {
 }
 
 func (w *WebviewWindow) Run() {
-	if w.windowImpl() != nil {
+	w.runWithVisible(false)
+}
+
+func (w *WebviewWindow) runWithVisible(forceShow bool) {
+	if !forceShow && w.windowImpl() != nil {
 		return
 	}
 
@@ -528,13 +532,22 @@ func (w *WebviewWindow) Run() {
 		}
 	}
 
-	// Construct, publish, and run the platform impl in one main-thread turn.
-	// Serializing on the UI thread eliminates any lock inversion between Run
-	// and a concurrent Show() -> InvokeSync(w.Run), keeps RegisterHook inside
-	// macOS constructors outside implLock, and guarantees callers never
-	// observe a published impl before impl.run() has initialized it.
+	// Construct, publish, and run (or show) the platform impl in one
+	// main-thread turn. Serializing on the UI thread eliminates lock
+	// inversions with Show(), keeps macOS RegisterHook outside implLock,
+	// avoids racing w.options.Hidden with native run(), and guarantees
+	// callers never observe an uninitialized impl.
 	InvokeSync(func() {
-		if w.windowImpl() != nil {
+		if forceShow {
+			w.options.Hidden = false
+		}
+		if impl := w.windowImpl(); impl != nil {
+			if forceShow && !w.isDestroyed() {
+				impl.show()
+			}
+			return
+		}
+		if w.isDestroyed() {
 			return
 		}
 		impl := newWebviewWindowImpl(w)
@@ -558,16 +571,27 @@ func (w *WebviewWindow) SetAlwaysOnTop(b bool) Window {
 
 // Show shows the window.
 func (w *WebviewWindow) Show() Window {
-	if globalApplication.platformImpl() == nil {
+	if globalApplication.platformImpl() == nil || !globalApplication.isRunning() {
+		// Before app startup completes (including ServiceStartup on GTK4,
+		// which runs inline before the native loop activates), record the
+		// visibility request so pendingRun creates the window visible after
+		// activation without deadlocking on waitForActivation().
+		w.options.Hidden = false
 		return w
 	}
-	impl := w.windowImpl()
-	if impl == nil || w.isDestroyed() {
-		InvokeSync(w.Run)
+	if w.isDestroyed() {
 		return w
 	}
-	w.options.Hidden = false
-	InvokeSync(impl.show)
+	if w.windowImpl() == nil {
+		w.runWithVisible(true)
+		return w
+	}
+	InvokeSync(func() {
+		w.options.Hidden = false
+		if impl := w.windowImpl(); impl != nil && !w.isDestroyed() {
+			impl.show()
+		}
+	})
 	return w
 }
 

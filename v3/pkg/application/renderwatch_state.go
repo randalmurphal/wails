@@ -590,18 +590,11 @@ func (r *renderRecoveryState) navigationStarted(navID uint64) {
 	r.recoveryNavFailed = false
 }
 
-// isCurrentRebuildNavigationFailure reports whether a failed
-// NavigationCompleted event belongs to the replacement controller's current
-// boot navigation (not an earlier navigation superseded by a newer
-// NavigationStarting).
-func (r *renderRecoveryState) isCurrentRebuildNavigationFailure(navID uint64, hasNavID bool) bool {
-	if !r.rebuildInFlight || r.active {
-		return false
-	}
-	if hasNavID && r.recoveryNavID != 0 && navID != r.recoveryNavID {
-		return false
-	}
-	return true
+// hasFailedRebuildNavigation reports whether the replacement controller's
+// latest boot navigation ended in failure and has neither been superseded by a
+// newer navigation nor succeeded.
+func (r *renderRecoveryState) hasFailedRebuildNavigation() bool {
+	return r.rebuildInFlight && !r.active && r.recoveryNavFailed
 }
 
 // shouldResetWebviewRecoveryBudget reports whether a navigation completion
@@ -618,13 +611,23 @@ func shouldResetWebviewRecoveryBudget(isSuccess bool, err error) bool {
 // NavigationId is rejected.
 func (r *renderRecoveryState) acceptNavigationCompleted(isSuccess bool, navErr error, navID uint64, hasNavID bool) bool {
 	if !shouldResetWebviewRecoveryBudget(isSuccess, navErr) {
-		if r.active && r.awaitingRecoveryNav && hasNavID && r.recoveryNavID != 0 && navID == r.recoveryNavID {
-			r.recoveryNavFailed = true
+		if r.active && r.awaitingRecoveryNav {
+			if hasNavID && r.recoveryNavID != 0 && navID == r.recoveryNavID {
+				r.recoveryNavFailed = true
+			}
+		} else if r.rebuildInFlight && !r.active {
+			if !hasNavID || r.recoveryNavID == 0 || navID == r.recoveryNavID {
+				r.recoveryNavFailed = true
+			}
 		}
 		return false
 	}
 	if r.active && r.awaitingRecoveryNav {
 		if !hasNavID || r.recoveryNavID == 0 || navID != r.recoveryNavID {
+			return false
+		}
+	} else if r.rebuildInFlight && r.recoveryNavID != 0 {
+		if !hasNavID || navID != r.recoveryNavID {
 			return false
 		}
 	}
@@ -661,6 +664,8 @@ func (r *renderRecoveryState) navigationCommitted(now time.Time) bool {
 		return false
 	}
 	r.rebuildInFlight = false
+	r.recoveryNavID = 0
+	r.recoveryNavFailed = false
 	return true
 }
 

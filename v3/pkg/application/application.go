@@ -1062,6 +1062,16 @@ func (a *App) Show() {
 	}
 }
 
+func (a *App) isRunning() bool {
+	if a == nil {
+		return false
+	}
+	a.runLock.Lock()
+	running := a.running
+	a.runLock.Unlock()
+	return running
+}
+
 func (a *App) runOrDeferToAppRun(r runnable) {
 	a.runLock.Lock()
 
