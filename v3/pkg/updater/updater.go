@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -137,6 +138,7 @@ func (u *Updater) Init(cfg Config) error {
 	if cfg.Arch == "" {
 		cfg.Arch = runtime.GOARCH
 	}
+	cfg.RelaunchArgs = slices.Clone(cfg.RelaunchArgs)
 	u.cfg = &cfg
 	u.current = cfg.CurrentVersion
 	u.state = StateIdle
@@ -445,6 +447,10 @@ func (u *Updater) Restart(_ context.Context) error {
 		u.mu.Unlock()
 		return ErrNotReady
 	}
+	args := selfArguments()
+	if u.cfg != nil && u.cfg.RelaunchArgs != nil {
+		args = u.cfg.RelaunchArgs
+	}
 	timeout := helperReadyTimeout
 	if u.cfg != nil && u.cfg.HelperReadyTimeout > 0 {
 		timeout = u.cfg.HelperReadyTimeout
@@ -468,6 +474,7 @@ func (u *Updater) Restart(_ context.Context) error {
 		envHelperPID+"="+itoa(os.Getpid()),
 		envHelperLog+"="+logPath,
 		envHelperReady+"="+readyPath,
+		envHelperArgs+"="+encodeLaunchArgs(args),
 	)
 
 	cmd := newDetachedCommand(self)

@@ -20,6 +20,8 @@ var selfExecutable = func() (string, error) {
 	return appImageOr(exe), nil
 }
 
+var selfArguments = func() []string { return os.Args[1:] }
+
 // appImageOr returns $APPIMAGE when exe runs from that AppImage's mount.
 // The mount is a read-only squashfs that vanishes on exit, so the AppImage
 // file is what must be replaced and re-executed. APPIMAGE is inherited by

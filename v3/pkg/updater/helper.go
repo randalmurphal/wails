@@ -1,6 +1,7 @@
 package updater
 
 import (
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
@@ -32,6 +33,7 @@ const (
 	envHelperPID    = "WAILS_UPDATER_HELPER_PID"    // parent PID to wait for
 	envHelperLog    = "WAILS_UPDATER_HELPER_LOG"    // optional log file path
 	envHelperReady  = "WAILS_UPDATER_HELPER_READY"  // readiness status file path
+	envHelperArgs   = "WAILS_UPDATER_HELPER_ARGS"   // encoded original arguments; never log
 )
 
 // HandleHelperMode returns immediately when the current process was not
@@ -41,6 +43,8 @@ const (
 //
 // The Wails application package calls this from application.New so that
 // `app.Updater.Restart` works without users wiring anything by hand.
+// Applications that dispatch CLI modes before application.New should call
+// this at entry, before parsing arguments or opening application state.
 func HandleHelperMode() {
 	if os.Getenv(envHelperMode) != "1" {
 		return
@@ -50,6 +54,11 @@ func HandleHelperMode() {
 	readyPath := os.Getenv(envHelperReady)
 	if target == "" || newPath == "" {
 		_ = signalHelperStatus(readyPath, "error: missing helper target or staged artifact")
+		os.Exit(2)
+	}
+	args, err := decodeLaunchArgs(os.Getenv(envHelperArgs))
+	if err != nil {
+		_ = signalHelperStatus(readyPath, "error: malformed helper launch arguments")
 		os.Exit(2)
 	}
 	if _, err := os.Stat(target); err != nil {
@@ -66,7 +75,7 @@ func HandleHelperMode() {
 	pid, _ := strconv.Atoi(os.Getenv(envHelperPID))
 	logPath := os.Getenv(envHelperLog)
 
-	code := runHelperSwap(target, newPath, pid, logPath, waitForPID, osLauncher{})
+	code := runHelperSwap(target, newPath, pid, logPath, waitForPID, osLauncher{args: args})
 	os.Exit(code)
 }
 
@@ -87,20 +96,48 @@ type launcher interface {
 	launch(path string) error
 }
 
-type osLauncher struct{}
+type osLauncher struct{ args []string }
 
-func (osLauncher) launch(path string) error {
-	var cmd *exec.Cmd
-	if runtime.GOOS == "darwin" && filepath.Ext(path) == ".app" {
-		cmd = exec.Command("open", "-n", path)
-	} else {
-		cmd = exec.Command(path)
-	}
+func (l osLauncher) launch(path string) error {
+	cmd := relaunchCommand(path, l.args, runtime.GOOS)
 	// Detach: we are about to exit; the new process must not depend on us.
 	cmd.Stdin = nil
 	cmd.Stdout = nil
 	cmd.Stderr = nil
+	applyDetachAttrs(cmd)
 	return cmd.Start()
+}
+
+func relaunchCommand(path string, args []string, goos string) *exec.Cmd {
+	if goos == "darwin" && filepath.Ext(path) == ".app" {
+		openArgs := []string{"-n", path}
+		if len(args) != 0 {
+			openArgs = append(append(openArgs, "--args"), args...)
+		}
+		return exec.Command("open", openArgs...)
+	}
+	return exec.Command(path, args...)
+}
+
+// NUL-terminated fields preserve empty arguments and even non-UTF8 Unix paths.
+// Base64 keeps the separator out of the environment. Original argv cannot
+// contain NUL; an absent value remains compatible with older helper callers.
+func encodeLaunchArgs(args []string) string {
+	if len(args) == 0 {
+		return ""
+	}
+	return base64.StdEncoding.EncodeToString([]byte(strings.Join(args, "\x00") + "\x00"))
+}
+
+func decodeLaunchArgs(raw string) ([]string, error) {
+	if raw == "" {
+		return nil, nil
+	}
+	data, err := base64.StdEncoding.DecodeString(raw)
+	if err != nil || len(data) == 0 || data[len(data)-1] != 0 {
+		return nil, errors.New("invalid updater launch arguments")
+	}
+	return strings.Split(string(data[:len(data)-1]), "\x00"), nil
 }
 
 // swapRetryDelay is the pause between replace attempts. Held in a var so
@@ -127,6 +164,9 @@ var swapRetryDelay = 500 * time.Millisecond
 // a restore that itself failed after an earlier failure. Every other code has
 // either changed nothing or rolled back to what was there before.
 func runHelperSwap(target, newPath string, parentPID int, logPath string, wait processWaiter, l launcher) int {
+	// Both the replacement and every rollback launch must leave helper mode.
+	// All inputs (including args in the launcher) were captured before entry.
+	clearHelperEnv()
 	lg := openHelperLog(logPath)
 	defer lg.Close()
 
@@ -453,7 +493,7 @@ func (h *helperLog) Close() {
 // process. Called after the parent exits and before backup or replacement,
 // so both the new application and any recovered original boot normally.
 func clearHelperEnv() {
-	for _, k := range []string{envHelperMode, envHelperTarget, envHelperNew, envHelperPID, envHelperLog, envHelperReady} {
+	for _, k := range []string{envHelperMode, envHelperTarget, envHelperNew, envHelperPID, envHelperLog, envHelperReady, envHelperArgs} {
 		_ = os.Unsetenv(k)
 	}
 }
