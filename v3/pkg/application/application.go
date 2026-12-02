@@ -1102,16 +1102,19 @@ func (a *App) runOrDeferToAppRun(r runnable) {
 	// No TOC/TOU risk here because a.running can never switch back to false.
 	a.runLock.Unlock()
 
-	if !a.isReadyForWindowInit() {
-		// On GTK4, running is set before pending shortcuts flush and before
-		// gtk_application_run activates. Run off the main thread so a
-		// pre-activation callback creating a window does not deadlock on
-		// waitForActivation().
-		go func() {
-			defer handlePanic()
-			r.Run()
-		}()
-		return
+	if _, isWindow := r.(*WebviewWindow); isWindow {
+		if nativeApp := a.platformImpl(); nativeApp != nil && nativeApp.isOnMainThread() && !a.isReadyForWindowInit() {
+			// On GTK4, running is set before pending shortcuts flush and before
+			// gtk_application_run activates. Only window creation on the thread
+			// that must deliver activation is deferred off-thread so it does not
+			// deadlock on waitForActivation(); system trays and off-thread
+			// window creators (e.g. URL-launch handlers) keep synchronous Run().
+			go func() {
+				defer handlePanic()
+				r.Run()
+			}()
+			return
+		}
 	}
 	r.Run()
 }

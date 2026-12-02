@@ -522,27 +522,7 @@ func (w *macosWebviewWindow) run() {
 				if options.CSS != "" {
 					runOnMain(func() { w.injectCSS(options.CSS) })
 				}
-				if w.parent.showIfNotHiddenOnUIThread() {
-					w.setHasShadow(!options.Mac.DisableShadow)
-					w.setAlwaysOnTop(options.AlwaysOnTop)
-				} else {
-					// Shadow/level can only be applied once the window has
-					// been shown; defer until it first becomes key (cgo parity).
-					var cancel func()
-					cancel = w.parent.OnWindowEvent(events.Mac.WindowDidBecomeKey, func(_ *WindowEvent) {
-						InvokeAsync(func() {
-							if w.parent.isHiddenRequested() {
-								return
-							}
-							if !w.isVisible() {
-								w.parent.showIfNotHiddenOnUIThread()
-							}
-							w.setHasShadow(!options.Mac.DisableShadow)
-							w.setAlwaysOnTop(options.AlwaysOnTop)
-							cancel()
-						})
-					})
-				}
+				w.parent.showIfNotHiddenOnUIThread()
 			})
 		})
 
@@ -576,11 +556,7 @@ func (w *macosWebviewWindow) applyMacOptions(options WebviewWindowOptions) {
 		w.win().send("setOpaque:", macWindowShouldBeOpaque(options, w.parent.notchWindow != nil))
 	}
 
-	level := macOptions.WindowLevel
-	if level == "" {
-		level = MacWindowLevelNormal
-	}
-	w.setWindowLevel(level)
+	w.setWindowLevel(effectiveMacWindowLevel(options))
 	w.setCollectionBehavior(macOptions.CollectionBehavior)
 
 	// Window buttons. Maximise and Fullscreen both drive the zoom button, so

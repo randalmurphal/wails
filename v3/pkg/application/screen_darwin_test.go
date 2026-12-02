@@ -101,6 +101,7 @@ type activationBlockedApp struct {
 	threadProbeApp
 	activated  atomic.Bool
 	waitCalled atomic.Bool
+	activateC  chan struct{}
 }
 
 func (a *activationBlockedApp) isActivated() bool {
@@ -109,6 +110,9 @@ func (a *activationBlockedApp) isActivated() bool {
 
 func (a *activationBlockedApp) waitForActivation() {
 	a.waitCalled.Store(true)
+	if a.activateC != nil {
+		<-a.activateC
+	}
 }
 
 // TestMacosRunAndConcurrentShowDoNotDeadlock exercises the real WebviewWindow.Run,
@@ -450,19 +454,64 @@ func TestMacosRunAndConcurrentShowDoNotDeadlock(t *testing.T) {
 		}
 	})
 
-	t.Run("pre-activation runOrDeferToAppRun does not block main thread", func(t *testing.T) {
-		probe := &activationBlockedApp{}
+	t.Run("pre-activation runOrDeferToAppRun defers only main-thread windows", func(t *testing.T) {
+		probe := &activationBlockedApp{activateC: make(chan struct{})}
 		app := &App{impl: probe, running: true}
 		prevApp := globalApplication
 		globalApplication = app
 		t.Cleanup(func() { globalApplication = prevApp })
 
-		ran := make(chan struct{}, 1)
-		app.runOrDeferToAppRun(runnableFunc(func() { ran <- struct{}{} }))
-		select {
-		case <-ran:
-		case <-time.After(2 * time.Second):
-			t.Fatal("deferred runnable did not start off the main thread")
+		var spy atomic.Pointer[darwinRunSpyImpl]
+		prevFactory := newWebviewWindowImpl
+		newWebviewWindowImpl = func(w *WebviewWindow) webviewWindowImpl {
+			realImpl := newWindowImpl(w)
+			s := &darwinRunSpyImpl{webviewWindowImpl: realImpl, parent: w}
+			spy.Store(s)
+			return s
+		}
+		t.Cleanup(func() { newWebviewWindowImpl = prevFactory })
+
+		// 1. Non-window runnable (e.g. SystemTray) runs synchronously on the main thread.
+		probe.onMain.Store(true)
+		var ranInline bool
+		app.runOrDeferToAppRun(runnableFunc(func() { ranInline = true }))
+		if !ranInline {
+			t.Fatal("non-window runnable was unexpectedly deferred off the main thread")
+		}
+
+		// 2. Main-thread pre-activation WebviewWindow returns immediately instead
+		// of deadlocking on waitForActivation(), then initializes once activation closes.
+		w := &WebviewWindow{
+			options:        WebviewWindowOptions{Hidden: true},
+			eventListeners: make(map[uint][]*WindowEventListener),
+			eventHooks:     make(map[uint][]*WindowEventListener),
+		}
+		app.runOrDeferToAppRun(w)
+
+		// Wait until the deferred goroutine enters waitForActivation().
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) && !probe.waitCalled.Load() {
+			time.Sleep(time.Millisecond)
+		}
+		if !probe.waitCalled.Load() {
+			t.Fatal("deferred pre-activation window did not wait for activation")
+		}
+
+		// The deferred worker runs off the main thread, so once activation closes
+		// it queues InvokeSync onto probe.pending; drain it on the main thread.
+		probe.onMain.Store(false)
+		probe.activated.Store(true)
+		close(probe.activateC)
+		deadline = time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			probe.runPending()
+			if s := spy.Load(); s != nil && s.runs.Load() == 1 {
+				break
+			}
+			time.Sleep(time.Millisecond)
+		}
+		if s := spy.Load(); s == nil || s.runs.Load() != 1 {
+			t.Fatal("deferred pre-activation window did not run after activation")
 		}
 	})
 }

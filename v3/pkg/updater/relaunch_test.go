@@ -191,6 +191,15 @@ func TestDiscardStagingRemovesUnclaimedDirUpdatesStateAndRetriesFailures(t *test
 	}
 }
 
+type sizingStubWindow struct {
+	w, h int
+}
+
+func (s *sizingStubWindow) EmitEvent(string, ...any) bool { return true }
+func (s *sizingStubWindow) Show()                         {}
+func (s *sizingStubWindow) Close()                        {}
+func (s *sizingStubWindow) SetSize(w, h int)              { s.w, s.h = w, h }
+
 func TestFailWithCleanupRetainsUnremovableStagingDirWithoutExposingPayload(t *testing.T) {
 	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
 		t.Skip("directory chmod 0500 read-only guard requires non-root Unix")
@@ -206,9 +215,17 @@ func TestFailWithCleanupRetainsUnremovableStagingDirWithoutExposingPayload(t *te
 	t.Cleanup(func() { _ = os.Chmod(stageDir, 0o700) })
 
 	u := New(nil)
+	win := &sizingStubWindow{w: availableWidth, h: availableHeight}
+	u.sessMu.Lock()
+	u.session = &windowSession{handle: win}
+	u.sessMu.Unlock()
+
 	err := u.failWithCleanup(StageInstall, "github", stageDir, context.Canceled)
-	if !errors.Is(err, context.Canceled) || !strings.Contains(err.Error(), "remove staging dir") {
-		t.Fatalf("failWithCleanup error = %v, want context.Canceled + remove staging dir error", err)
+	if !errors.Is(err, context.Canceled) || !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("failWithCleanup error = %v, want errors.Is(context.Canceled) and errors.Is(os.ErrPermission)", err)
+	}
+	if win.w != upToDateWidth || win.h != upToDateHeight {
+		t.Fatalf("error window size = %dx%d, want compact %dx%d", win.w, win.h, upToDateWidth, upToDateHeight)
 	}
 	if got := u.DownloadedPath(); got != "" {
 		t.Fatalf("DownloadedPath after failed cleanup = %q, want empty", got)

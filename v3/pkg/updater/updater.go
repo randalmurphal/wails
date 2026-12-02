@@ -363,16 +363,14 @@ func (u *Updater) failWithCleanup(stage Stage, providerName, tmpDir string, caus
 	if tmpDir != "" {
 		rmErr = os.RemoveAll(tmpDir)
 	}
-	u.mu.Lock()
 	if rmErr != nil {
+		u.mu.Lock()
 		u.stagingDir = tmpDir
 		u.resolved = ""
+		u.mu.Unlock()
+		cause = fmt.Errorf("%w (remove staging dir: %w)", cause, rmErr)
 	}
-	u.state = StateError
-	u.mu.Unlock()
-	if rmErr != nil {
-		cause = fmt.Errorf("%w (remove staging dir: %v)", cause, rmErr)
-	}
+	u.transition(StateError)
 	if u.host != nil {
 		u.host.Emit(EventError, ErrorInfo{Stage: stage, Message: cause.Error(), Provider: providerName})
 	}

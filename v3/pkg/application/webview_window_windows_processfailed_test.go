@@ -404,10 +404,11 @@ func TestNavigationCompletedCallbackGatesRecoveryOnSuccessAndNavID(t *testing.T)
 }
 
 func TestPostRebuildFailedNavigationClearsIndicatorOnBudgetExhaustion(t *testing.T) {
+	probe := &threadProbeApp{}
 	previous := globalApplication
 	globalApplication = &App{
 		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
-		impl:   &windowsApp{},
+		impl:   probe,
 	}
 	t.Cleanup(func() { globalApplication = previous })
 
@@ -431,9 +432,31 @@ func TestPostRebuildFailedNavigationClearsIndicatorOnBudgetExhaustion(t *testing
 	args := (*edge.ICoreWebView2NavigationCompletedEventArgs)(unsafe.Pointer(obj))
 
 	w.navigationCompleted(nil, args)
+	if !w.rebuildNavFailurePending {
+		t.Fatal("failed post-rebuild navigation did not queue its deferred recovery callback")
+	}
+
+	// Wait until the goroutine posts the deferred InvokeAsync callback onto
+	// probe, then run it on the simulated UI thread and assert the indicator cleared.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		probe.mu.Lock()
+		queued := len(probe.pending)
+		probe.mu.Unlock()
+		if queued > 0 {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	probe.onMain.Store(true)
+	probe.runPending()
+
 	select {
 	case <-windowEvents:
 	default:
+	}
+	if w.rebuildNavFailurePending {
+		t.Fatal("deferred post-rebuild navigation callback did not execute")
 	}
 	if w.renderRecovery.rebuildInFlight {
 		t.Fatal("failed post-rebuild navigation with exhausted budget left rebuildInFlight stuck true")
