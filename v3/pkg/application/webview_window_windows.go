@@ -77,6 +77,13 @@ type windowsWebviewWindow struct {
 	// Main-thread only, like the rest of the webview state.
 	webviewRecoveryAttempts int
 	webviewRecoveryPending  bool
+	// renderRecovery is the renderer liveness watchdog and the recovery
+	// episode it (or a RENDER_PROCESS_UNRESPONSIVE notification) opens.
+	// Main-thread only. See webview_window_windows_renderwatch.go.
+	renderRecovery renderRecoveryState
+	// renderForensics tracks which recovery episode a minidump capture has
+	// already been taken for. Main-thread only. See renderforensics.go.
+	renderForensics renderForensicsState
 
 	// Window visibility management - robust fallback for issue #2861
 	showRequested     bool        // Track if show() was called before navigation completed
@@ -497,6 +504,7 @@ func (w *windowsWebviewWindow) newChromium() *edge.Chromium {
 	if globalApplication.options.ErrorHandler != nil {
 		chromium.SetErrorCallback(globalApplication.options.ErrorHandler)
 	}
+	chromium.SetErrorPolicy(w.webviewErrorReported)
 	return chromium
 }
 
@@ -618,9 +626,13 @@ func (w *windowsWebviewWindow) run() {
 	}
 
 	if !w.setupChromium(false) {
-		globalApplication.fatal("unable to initialise WebView2 for window %q", options.Title)
+		globalApplication.error("webview2: window %v has no controller; abandoning its setup", w.parent.id)
 		return
 	}
+
+	// The watchdog outlives controller rebuilds so it is started once here
+	// rather than in setupChromium, which rebuildWebViewWithReason also calls.
+	w.startRenderWatchdog()
 
 	if options.Windows.WindowDidMoveDebounceMS == 0 {
 		options.Windows.WindowDidMoveDebounceMS = 50
@@ -1814,9 +1826,13 @@ func (w *windowsWebviewWindow) WndProc(msg uint32, wparam, lparam uintptr) uintp
 		}()
 
 		// Now do the actual close
+		w.stopRenderWatchdog()
 		w.requestCancellation.close()
 		w.chromium.ShuttingDown()
 		return w32.DefWindowProc(w.hwnd, w32.WM_CLOSE, 0, 0)
+	case w32.WM_DESTROY:
+		// Stop the watchdog on every teardown path (Close, Destroy, or OS destroy).
+		w.stopRenderWatchdog()
 	case w32.WM_SETCURSOR:
 		if w.compositionCursor != 0 && w32.LOWORD(uint32(lparam)) == w32.HTCLIENT {
 			w32.SetCursor(w.compositionCursor)
@@ -1869,6 +1885,9 @@ func (w *windowsWebviewWindow) WndProc(msg uint32, wparam, lparam uintptr) uintp
 		}
 	case w32.WM_PAINT:
 		w.parent.emit(events.Windows.WindowPaint)
+		if w.paintRenderRecoveryIndicator() {
+			return 0
+		}
 	case w32.WM_ERASEBKGND:
 		w.parent.emit(events.Windows.WindowBackgroundErase)
 		// Paint the background with the configured colour so that areas not yet
@@ -2640,6 +2659,9 @@ func (w *windowsWebviewWindow) setupChromium(recovering bool) (ready bool) {
 		} else if !isSuccessful {
 			globalApplication.debug("webview suspend declined by browser", "window", w.parent.id)
 		}
+		if errorCode != 0 || !isSuccessful {
+			w.setWebviewSuspended(false)
+		}
 	}
 
 	if recovering {
@@ -2893,6 +2915,8 @@ func (w *windowsWebviewWindow) navigationCompleted(
 	sender *edge.ICoreWebView2,
 	args *edge.ICoreWebView2NavigationCompletedEventArgs,
 ) {
+	w.renderNavigationCommitted()
+
 	// Only a *successful* load means recovery worked. A dead render process
 	// leaves WebView2 on an error page, and that error page fires this callback
 	// too — resetting on it would hand a crash-looping renderer a fresh budget
@@ -3262,7 +3286,9 @@ func (w *windowsWebviewWindow) suspendWebview() {
 		globalApplication.error("suspendWebview: TrySuspend: %s", err)
 		// The webview stays hidden - resumeWebview's Show reverses it on
 		// restore regardless of suspend state.
+		return
 	}
+	w.setWebviewSuspended(true)
 }
 
 // resumeWebview resumes a suspended WebView2 and re-shows its surface.
@@ -3278,6 +3304,7 @@ func (w *windowsWebviewWindow) resumeWebview() {
 	if err := w.chromium.Show(); err != nil {
 		globalApplication.error("resumeWebview: show webview: %s", err)
 	}
+	w.setWebviewSuspended(false)
 }
 
 // setMemoryUsageTargetLevel updates ICoreWebView2_19's memory usage target level.
@@ -3438,7 +3465,18 @@ func (w *windowsWebviewWindow) processFailed(_ *edge.ICoreWebView2, args *edge.I
 
 	action := webviewRecoveryActionFor(kind)
 	if action == webviewRecoveryNone {
-		globalApplication.info("webview2: process failed (kind=%d); leaving recovery to the browser process", kind)
+		globalApplication.info("webview2: process failed (kind=%s%s); leaving recovery to the browser process", kind, processFailureDetails(args))
+		return
+	}
+
+	// RENDER_PROCESS_UNRESPONSIVE is handed to the render watchdog episode,
+	// which captures forensics, re-navigates, and escalates to a controller
+	// rebuild if re-navigation does not commit within its deadline.
+	if kind == edge.COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_UNRESPONSIVE {
+		globalApplication.error("webview2: process failed: kind=%s%s", kind, processFailureDetails(args))
+		go InvokeAsync(func() {
+			w.beginRenderRecovery("WebView2 reported the render process unresponsive")
+		})
 		return
 	}
 
@@ -3447,7 +3485,9 @@ func (w *windowsWebviewWindow) processFailed(_ *edge.ICoreWebView2, args *edge.I
 	var restore func()
 	switch action {
 	case webviewRecoveryRebuild:
-		restore = w.rebuildWebView
+		restore = func() {
+			w.rebuildWebViewWithReason("browser process exited")
+		}
 	case webviewRecoveryRenavigate:
 		if w.lastNavigatedURL == "" && w.parent.options.HTML == "" {
 			globalApplication.error("webview2: no navigation available for renderer recovery")
@@ -3468,13 +3508,13 @@ func (w *windowsWebviewWindow) processFailed(_ *edge.ICoreWebView2, args *edge.I
 
 	if !w.beginWebviewRecovery() {
 		globalApplication.error(
-			"webview2: process failed (kind=%d) and %d consecutive recovery attempts have not restored the webview; giving up, the window will stay blank until the application restarts",
-			kind, maxWebviewRecoveryAttempts,
+			"webview2: process failed (kind=%s%s) and %d consecutive recovery attempts have not restored the webview; giving up, the window will stay blank until the application restarts",
+			kind, processFailureDetails(args), maxWebviewRecoveryAttempts,
 		)
 		return
 	}
-	globalApplication.error("webview2: process failed (kind=%d); recovery attempt %d of %d",
-		kind, w.webviewRecoveryAttempts, maxWebviewRecoveryAttempts)
+	globalApplication.error("webview2: process failed (kind=%s%s); recovery attempt %d of %d",
+		kind, processFailureDetails(args), w.webviewRecoveryAttempts, maxWebviewRecoveryAttempts)
 
 	// InvokeAsync runs inline on the UI thread; the goroutine forces a post
 	// so controller creation happens after the WebView2 event handler returns.
@@ -3485,38 +3525,56 @@ func (w *windowsWebviewWindow) processFailed(_ *edge.ICoreWebView2, args *edge.I
 	})
 }
 
-// rebuildWebView replaces a dead WebView2 controller with a fresh one.
-// setupChromium re-applies every setting and restores lastNavigatedURL, so
-// this only has to supply the controller.
-//
-// The old Chromium instance is abandoned rather than re-embedded: after a
-// browser-process exit every COM reference it holds is dangling, and
-// edge.Chromium.Embed's init-wait loop keys on a per-instance flag that a used
-// instance has already set, so re-embedding the same instance would return
-// before the new controller exists.
-//
-// A replacement that fails setupChromium is abandoned the same way, never
-// restored: it is already shut down, and edge.Chromium.ProcessFailed no-ops
-// once ShuttingDown has run, so putting it back in place of w.chromium would
-// silently swallow every future process failure and leave the window blank
-// until the application restarts. Instead, while the recovery attempt budget
-// allows, a fresh instance is tried in its place (#6167).
+// processFailureDetails renders the extended diagnostics from
+// ICoreWebView2ProcessFailedEventArgs2 (reason, exit code, process
+// description) for the process-failed log line. Returns "" when the
+// installed WebView2 runtime predates the interface.
+func processFailureDetails(args *edge.ICoreWebView2ProcessFailedEventArgs) string {
+	args2 := args.GetICoreWebView2ProcessFailedEventArgs2()
+	if args2 == nil {
+		return ""
+	}
+	defer args2.Release()
+	var b strings.Builder
+	if reason, err := args2.GetReason(); err == nil {
+		fmt.Fprintf(&b, " reason=%s", reason)
+	}
+	if exitCode, err := args2.GetExitCode(); err == nil {
+		fmt.Fprintf(&b, " exitCode=%d", exitCode)
+	}
+	if desc, err := args2.GetProcessDescription(); err == nil && desc != "" {
+		fmt.Fprintf(&b, " process=%q", desc)
+	}
+	return b.String()
+}
+
 func (w *windowsWebviewWindow) rebuildWebView() {
+	w.rebuildWebViewWithReason("browser process exited")
+}
+
+func (w *windowsWebviewWindow) rebuildWebViewWithReason(reason string) {
 	for {
 		// A window destroyed between the failure and this callback has no HWND to
-		// embed into — shutting the app down kills the WebView2 processes, so a
+		// embed into - shutting the app down kills the WebView2 processes, so a
 		// process failure racing teardown is expected rather than exceptional.
 		if w.parent.isDestroyed() || w.hwnd == 0 {
 			return
 		}
-		globalApplication.info("webview2: rebuilding controller after browser process exit")
+		globalApplication.info("webview2: rebuilding controller", "window", w.parent.id, "reason", reason)
+		w.renderControllerReplaced("controller rebuilt")
+		w.renderRecovery.rebuildStarted()
 		// The abandoned instance's DComp target stays bound to the HWND, and an
 		// HWND can only carry one: without this release the replacement fails
 		// composition setup with DCOMPOSITION_ERROR_WINDOW_ALREADY_COMPOSED and
 		// silently falls back to windowed hosting, so a WebView2CompositionHosting
 		// window would come back with the wrong hosting mode.
 		w.requestCancellation.close()
-		w.chromium.Close()
+		if w.chromium != nil {
+			w.chromium.Close()
+		}
+		// Repaint after Close so the WebView2 child HWND no longer covers the
+		// client area and the GDI rebuilding indicator is visible.
+		w.repaintRenderRecoveryIndicator()
 		w.chromium = w.newChromium()
 		if w.setupChromium(true) {
 			return

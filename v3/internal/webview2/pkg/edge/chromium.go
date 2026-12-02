@@ -108,8 +108,10 @@ type Chromium struct {
 	MoveFocusRequestedCallback func(reason COREWEBVIEW2_MOVE_FOCUS_REASON) bool
 	CursorChangedCallback      func(cursor HCURSOR, systemCursorID uint32)
 
-	// Error handling
+	// Error handling. globalErrorCallback reports an error; errorPolicy
+	// decides what happens next when installed by the host.
 	globalErrorCallback func(error)
+	errorPolicy         func(error)
 
 	shuttingDown bool
 
@@ -184,6 +186,13 @@ func (e *Chromium) ShuttingDown() {
 	e.MoveFocusRequestedCallback = nil
 	e.CursorChangedCallback = nil
 	e.globalErrorCallback = globalErrorHandler
+	e.errorPolicy = nil
+}
+
+// IsShuttingDown reports whether the host has announced that this instance is
+// being torn down.
+func (e *Chromium) IsShuttingDown() bool {
+	return e.shuttingDown
 }
 
 // Close abandons this instance and releases its controller and environment.
@@ -207,7 +216,13 @@ func (e *Chromium) Close() {
 }
 
 func (e *Chromium) errorCallback(err error) {
-	e.globalErrorCallback(err)
+	if e.globalErrorCallback != nil {
+		e.globalErrorCallback(err)
+	}
+	if e.errorPolicy != nil {
+		e.errorPolicy(err)
+		return
+	}
 	os.Exit(1)
 }
 
@@ -215,6 +230,13 @@ func (e *Chromium) SetErrorCallback(callback func(error)) {
 	if callback != nil {
 		e.globalErrorCallback = callback
 	}
+}
+
+// SetErrorPolicy installs the host's decision function for fatal startup
+// errors reported through errorCallback. When nil, errorCallback retains the
+// default os.Exit(1) behaviour.
+func (e *Chromium) SetErrorPolicy(policy func(error)) {
+	e.errorPolicy = policy
 }
 
 func (e *Chromium) SetCursorChangedCallback(callback func(cursor HCURSOR, systemCursorID uint32)) {
