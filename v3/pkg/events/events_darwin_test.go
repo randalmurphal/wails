@@ -29,8 +29,11 @@ func TestDarwinHasListenersHonorsRegistrationAndForwarding(t *testing.T) {
 		t.Fatal("registering ApplicationDidFinishLaunching enabled ApplicationWillUpdate")
 	}
 
-	// Enabling window event forwarding enables window events, NEVER unregistered application events.
-	setWindowEventForwardingEnabledForTest(true)
+	// Refcounted window event forwarding enables window events while at least
+	// one forwarding window is open, NEVER unregistered application events,
+	// and restores filtering once the last forwarding window closes.
+	incrementWindowEventForwardingForTest()
+	incrementWindowEventForwardingForTest()
 	if !hasListenersForTest(winResize) {
 		t.Fatal("WindowDidResize returned false when window event forwarding is enabled")
 	}
@@ -38,10 +41,15 @@ func TestDarwinHasListenersHonorsRegistrationAndForwarding(t *testing.T) {
 		t.Fatal("window event forwarding unexpectedly enabled ApplicationWillUpdate")
 	}
 
-	// With forwarding disabled again, explicit window listener registration still works.
-	setWindowEventForwardingEnabledForTest(false)
+	decrementWindowEventForwardingForTest()
+	if !hasListenersForTest(winResize) {
+		t.Fatal("WindowDidResize disabled prematurely while a second forwarding window remains")
+	}
+	decrementWindowEventForwardingForTest()
+	// Extra decrement must floor at zero without underflowing.
+	decrementWindowEventForwardingForTest()
 	if hasListenersForTest(winResize) {
-		t.Fatal("WindowDidResize still true after disabling forwarding")
+		t.Fatal("WindowDidResize still true after last forwarding window closed")
 	}
 	registerListenerForTest(winResize)
 	if !hasListenersForTest(winResize) {

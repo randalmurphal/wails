@@ -12,7 +12,7 @@ package events
 #include <stdatomic.h>
 
 static _Atomic bool hasListener[MAX_EVENTS];
-static _Atomic bool windowEventForwardingEnabled;
+static _Atomic int windowEventForwardingCount;
 
 void registerListener(unsigned int event) {
 	if (event < MAX_EVENTS) {
@@ -20,8 +20,19 @@ void registerListener(unsigned int event) {
 	}
 }
 
-void setWindowEventForwardingEnabled(bool enabled) {
-	atomic_store_explicit(&windowEventForwardingEnabled, enabled, memory_order_release);
+void incrementWindowEventForwardingCount(void) {
+	atomic_fetch_add_explicit(&windowEventForwardingCount, 1, memory_order_acq_rel);
+}
+
+void decrementWindowEventForwardingCount(void) {
+	int cur = atomic_load_explicit(&windowEventForwardingCount, memory_order_acquire);
+	while (cur > 0) {
+		if (atomic_compare_exchange_weak_explicit(
+				&windowEventForwardingCount, &cur, cur - 1,
+				memory_order_acq_rel, memory_order_acquire)) {
+			return;
+		}
+	}
 }
 
 bool hasListeners(unsigned int event) {
@@ -34,14 +45,14 @@ bool hasListeners(unsigned int event) {
 	if (event >= EventApplicationDidBecomeActive && event <= EventApplicationWillUpdate) {
 		return atomic_load_explicit(&hasListener[event], memory_order_acquire);
 	}
-	if (atomic_load_explicit(&windowEventForwardingEnabled, memory_order_acquire)) {
+	if (atomic_load_explicit(&windowEventForwardingCount, memory_order_acquire) > 0) {
 		return true;
 	}
 	return atomic_load_explicit(&hasListener[event], memory_order_acquire);
 }
 
 void resetDarwinEventListenersForTest(void) {
-	atomic_store_explicit(&windowEventForwardingEnabled, false, memory_order_release);
+	atomic_store_explicit(&windowEventForwardingCount, 0, memory_order_release);
 	for (unsigned int i = 0; i < MAX_EVENTS; i++) {
 		atomic_store_explicit(&hasListener[i], false, memory_order_release);
 	}
@@ -49,7 +60,8 @@ void resetDarwinEventListenersForTest(void) {
 */
 import "C"
 
-func registerListenerForTest(event uint)             { C.registerListener(C.uint(event)) }
-func setWindowEventForwardingEnabledForTest(on bool) { C.setWindowEventForwardingEnabled(C.bool(on)) }
-func hasListenersForTest(event uint) bool            { return bool(C.hasListeners(C.uint(event))) }
-func resetDarwinEventListenersForTest()              { C.resetDarwinEventListenersForTest() }
+func registerListenerForTest(event uint)     { C.registerListener(C.uint(event)) }
+func incrementWindowEventForwardingForTest() { C.incrementWindowEventForwardingCount() }
+func decrementWindowEventForwardingForTest() { C.decrementWindowEventForwardingCount() }
+func hasListenersForTest(event uint) bool    { return bool(C.hasListeners(C.uint(event))) }
+func resetDarwinEventListenersForTest()      { C.resetDarwinEventListenersForTest() }

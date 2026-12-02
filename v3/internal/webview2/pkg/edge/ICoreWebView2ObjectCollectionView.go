@@ -47,9 +47,9 @@ func (i *ICoreWebView2ObjectCollectionView) GetCount() (uint32, error) {
 	return value, nil
 }
 
-func (i *ICoreWebView2ObjectCollectionView) GetValueAtIndex(index uint32) (*_IUnknownVtbl, error) {
+func (i *ICoreWebView2ObjectCollectionView) GetValueAtIndex(index uint32) (*IUnknown, error) {
 
-	var value *_IUnknownVtbl
+	var value *IUnknown
 	hr, _, _ := i.vtbl.GetValueAtIndex.Call(
 		uintptr(unsafe.Pointer(i)),
 		uintptr(index),

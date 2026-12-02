@@ -79,12 +79,13 @@ type cancellationCommand struct {
 
 func (c *windowsRequestCancellation) enableSession(session string, done func(error)) {
 	commands := []cancellationCommand{
-		// Pass zero buffer sizes so DevTools NetworkHandler does not retain up
-		// to 100 MB of response bodies that request cancellation never reads.
+		// Cap response body retention to 0 bytes and POST body capture to 1 byte
+		// (Blink treats maxPostDataSize=0 as unlimited) so Network.enable does
+		// not retain response/request payloads that cancellation never reads.
 		{method: "Network.enable", params: map[string]int{
 			"maxTotalBufferSize":    0,
 			"maxResourceBufferSize": 0,
-			"maxPostDataSize":       0,
+			"maxPostDataSize":       1,
 		}},
 		{method: "Runtime.enable", params: struct{}{}},
 		{method: "Runtime.addBinding", params: map[string]string{"name": keepaliveBinding}},

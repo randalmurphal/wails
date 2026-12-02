@@ -651,6 +651,13 @@ func (a *App) error(message string, args ...any) {
 	a.handleError(fmt.Errorf(message, args...))
 }
 
+func (a *App) platformImpl() platformApp {
+	a.earlyDispatchLock.Lock()
+	impl := a.impl
+	a.earlyDispatchLock.Unlock()
+	return impl
+}
+
 func (a *App) Run() error {
 	a.runLock.Lock()
 	// Prevent double invocations.

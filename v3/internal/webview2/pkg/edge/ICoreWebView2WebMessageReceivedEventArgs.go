@@ -13,11 +13,51 @@ type iCoreWebView2WebMessageReceivedEventArgsVtbl struct {
 	GetSource                ComProc
 	GetWebMessageAsJSON      ComProc
 	TryGetWebMessageAsString ComProc
-	GetAdditionalObjects     ComProc
 }
 
 type ICoreWebView2WebMessageReceivedEventArgs struct {
 	vtbl *iCoreWebView2WebMessageReceivedEventArgsVtbl
+}
+
+type iCoreWebView2WebMessageReceivedEventArgs2Vtbl struct {
+	iCoreWebView2WebMessageReceivedEventArgsVtbl
+	GetAdditionalObjects ComProc
+}
+
+type ICoreWebView2WebMessageReceivedEventArgs2 struct {
+	vtbl *iCoreWebView2WebMessageReceivedEventArgs2Vtbl
+}
+
+func (i *ICoreWebView2WebMessageReceivedEventArgs2) Release() uint32 {
+	r, _, _ := i.vtbl.Release.Call(uintptr(unsafe.Pointer(i)))
+	return uint32(r)
+}
+
+func (i *ICoreWebView2WebMessageReceivedEventArgs) GetICoreWebView2WebMessageReceivedEventArgs2() *ICoreWebView2WebMessageReceivedEventArgs2 {
+	var result *ICoreWebView2WebMessageReceivedEventArgs2
+	iid := NewGUID("{06fc7ab7-c90c-4297-9389-33ca01cf6d5e}")
+	hr, _, _ := i.vtbl.QueryInterface.Call(
+		uintptr(unsafe.Pointer(i)),
+		uintptr(unsafe.Pointer(iid)),
+		uintptr(unsafe.Pointer(&result)),
+	)
+	if windows.Handle(hr) != windows.S_OK {
+		return nil
+	}
+	return result
+}
+
+func (i *ICoreWebView2WebMessageReceivedEventArgs2) GetAdditionalObjects() (*ICoreWebView2ObjectCollectionView, error) {
+	var value *ICoreWebView2ObjectCollectionView
+
+	hr, _, _ := i.vtbl.GetAdditionalObjects.Call(
+		uintptr(unsafe.Pointer(i)),
+		uintptr(unsafe.Pointer(&value)),
+	)
+	if windows.Handle(hr) != windows.S_OK {
+		return nil, windows.Errno(hr)
+	}
+	return value, nil
 }
 
 func (i *ICoreWebView2WebMessageReceivedEventArgs) GetSource() (string, error) {
@@ -35,16 +75,12 @@ func (i *ICoreWebView2WebMessageReceivedEventArgs) GetSource() (string, error) {
 }
 
 func (i *ICoreWebView2WebMessageReceivedEventArgs) GetAdditionalObjects() (*ICoreWebView2ObjectCollectionView, error) {
-	var value *ICoreWebView2ObjectCollectionView
-
-	hr, _, _ := i.vtbl.GetAdditionalObjects.Call(
-		uintptr(unsafe.Pointer(i)),
-		uintptr(unsafe.Pointer(&value)),
-	)
-	if windows.Handle(hr) != windows.S_OK {
-		return nil, windows.Errno(hr)
+	args2 := i.GetICoreWebView2WebMessageReceivedEventArgs2()
+	if args2 == nil {
+		return nil, UnsupportedCapabilityError
 	}
-	return value, nil
+	defer args2.Release()
+	return args2.GetAdditionalObjects()
 }
 
 func (i *ICoreWebView2WebMessageReceivedEventArgs) TryGetWebMessageAsString() (string, error) {

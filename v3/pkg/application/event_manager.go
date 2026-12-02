@@ -86,9 +86,8 @@ func (em *EventManager) OnApplicationEvent(eventType events.ApplicationEventType
 		callback: callback,
 	}
 	em.app.applicationEventListeners[eventID] = append(em.app.applicationEventListeners[eventID], listener)
-	impl := em.app.impl
 	em.app.applicationEventListenersLock.Unlock()
-	if impl != nil {
+	if impl := em.app.platformImpl(); impl != nil {
 		impl.on(eventID)
 	}
 
@@ -111,9 +110,8 @@ func (em *EventManager) RegisterApplicationEventHook(eventType events.Applicatio
 		callback: callback,
 	}
 	em.app.applicationEventHooks[eventID] = append(em.app.applicationEventHooks[eventID], thisHook)
-	impl := em.app.impl
 	em.app.applicationEventHooksLock.Unlock()
-	if impl != nil {
+	if impl := em.app.platformImpl(); impl != nil {
 		impl.on(eventID)
 	}
 

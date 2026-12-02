@@ -69,12 +69,7 @@ func TestWindowEventForwardingPreservesNativeCallbacks(t *testing.T) {
 }
 
 func TestEmitSkipsDeadLetterWindowEventsWhenForwardingDisabled(t *testing.T) {
-	// Isolate windowEvents from any background consumer goroutine started by
-	// earlier tests (e.g., server-mode app.Run tests in the same package binary).
-	ch := make(chan *windowEvent, 5)
-	prev := windowEvents
-	windowEvents = ch
-	t.Cleanup(func() { windowEvents = prev })
+	ch := make(chan *windowEvent, 2)
 
 	drain := func() {
 		for {
@@ -94,17 +89,19 @@ func TestEmitSkipsDeadLetterWindowEventsWhenForwardingDisabled(t *testing.T) {
 	}
 
 	// Emitting an event with no hooks, no listeners, and JS forwarding disabled
-	// must not block or push onto windowEvents (even past its 5-slot buffer).
-	for i := 0; i < cap(ch)+10; i++ {
-		w.emit(events.Windows.WindowPaint)
+	// must skip enqueueing. Check predicate + single bounded send so a
+	// regression fails immediately instead of blocking.
+	if w.hasEventConsumers(uint(events.Windows.WindowPaint)) {
+		t.Fatal("hasEventConsumers = true with no hooks, no listeners, and forwarding disabled")
 	}
+	w.emitTo(events.Windows.WindowPaint, ch)
 	if got := len(ch); got != 0 {
 		t.Fatalf("queued %d dead-letter events, want 0", got)
 	}
 
 	// Registering a native listener enables emission for that event only.
 	cancelListener := w.OnWindowEvent(events.Windows.WindowPaint, func(*WindowEvent) {})
-	w.emit(events.Windows.WindowPaint)
+	w.emitTo(events.Windows.WindowPaint, ch)
 	if got := len(ch); got != 1 {
 		t.Fatalf("queued %d events with listener, want 1", got)
 	}
@@ -112,14 +109,14 @@ func TestEmitSkipsDeadLetterWindowEventsWhenForwardingDisabled(t *testing.T) {
 	cancelListener()
 
 	// After unsubscribing, dead-letter events are skipped again.
-	w.emit(events.Windows.WindowPaint)
+	w.emitTo(events.Windows.WindowPaint, ch)
 	if got := len(ch); got != 0 {
 		t.Fatalf("queued %d events after unsubscribe, want 0", got)
 	}
 
 	// Registering a native hook also enables emission.
 	cancelHook := w.RegisterHook(events.Windows.WindowPaint, func(*WindowEvent) {})
-	w.emit(events.Windows.WindowPaint)
+	w.emitTo(events.Windows.WindowPaint, ch)
 	if got := len(ch); got != 1 {
 		t.Fatalf("queued %d events with hook, want 1", got)
 	}
@@ -128,8 +125,37 @@ func TestEmitSkipsDeadLetterWindowEventsWhenForwardingDisabled(t *testing.T) {
 
 	// When JS forwarding is enabled (default), events are always emitted.
 	w.options.DisableWindowEventForwarding = false
-	w.emit(events.Windows.WindowPaint)
+	w.emitTo(events.Windows.WindowPaint, ch)
 	if got := len(ch); got != 1 {
 		t.Fatalf("queued %d events with forwarding enabled, want 1", got)
+	}
+}
+
+func TestHandleWindowEventSelfRemovingHookDoesNotSkipNextHook(t *testing.T) {
+	w := &WebviewWindow{
+		options:        WebviewWindowOptions{DisableWindowEventForwarding: true},
+		eventListeners: make(map[uint][]*WindowEventListener),
+		eventHooks:     make(map[uint][]*WindowEventListener),
+	}
+	var order []int
+	var cancelFirst func()
+	cancelFirst = w.RegisterHook(events.Common.WindowDidResize, func(*WindowEvent) {
+		order = append(order, 1)
+		cancelFirst()
+	})
+	w.RegisterHook(events.Common.WindowDidResize, func(*WindowEvent) {
+		order = append(order, 2)
+	})
+
+	w.HandleWindowEvent(uint(events.Common.WindowDidResize))
+	if len(order) != 2 || order[0] != 1 || order[1] != 2 {
+		t.Fatalf("hook invocation order = %v, want [1 2]", order)
+	}
+
+	// Second event must only run hook 2 because hook 1 removed itself.
+	order = nil
+	w.HandleWindowEvent(uint(events.Common.WindowDidResize))
+	if len(order) != 1 || order[0] != 2 {
+		t.Fatalf("second hook invocation order = %v, want [2]", order)
 	}
 }

@@ -173,9 +173,10 @@ type WindowEventListener struct {
 }
 
 type WebviewWindow struct {
-	options WebviewWindowOptions
-	impl    webviewWindowImpl
-	id      uint
+	options  WebviewWindowOptions
+	impl     webviewWindowImpl
+	implLock sync.RWMutex
+	id       uint
 
 	// notchWindow is set only by WindowManager.NewNotchWindow. It is kept
 	// outside WebviewWindowOptions so the lower-level constructor cannot create
@@ -503,21 +504,32 @@ func (w *WebviewWindow) SetSize(width, height int) Window {
 	return w
 }
 
+func (w *WebviewWindow) windowImpl() webviewWindowImpl {
+	w.implLock.RLock()
+	impl := w.impl
+	w.implLock.RUnlock()
+	return impl
+}
+
 func (w *WebviewWindow) Run() {
+	w.implLock.Lock()
 	if w.impl != nil {
+		w.implLock.Unlock()
 		return
 	}
-	w.impl = newWindowImpl(w)
+	impl := newWindowImpl(w)
+	w.impl = impl
+	w.implLock.Unlock()
 
 	// On Linux GTK4, we must wait for the application to be activated
 	// before creating windows with gtk_application_window_new()
-	if nativeApp := globalApplication.impl; nativeApp != nil {
+	if nativeApp := globalApplication.platformImpl(); nativeApp != nil {
 		if waiter, ok := nativeApp.(interface{ waitForActivation() }); ok {
 			waiter.waitForActivation()
 		}
 	}
 
-	InvokeSync(w.impl.run)
+	InvokeSync(impl.run)
 }
 
 // SetAlwaysOnTop sets the window to be always on top.
@@ -1051,8 +1063,8 @@ func (w *WebviewWindow) OnWindowEvent(
 	w.eventListenersLock.Lock()
 	w.eventListeners[eventID] = append(w.eventListeners[eventID], windowEventListener)
 	w.eventListenersLock.Unlock()
-	if w.impl != nil {
-		w.impl.on(eventID)
+	if impl := w.windowImpl(); impl != nil {
+		impl.on(eventID)
 	}
 
 	return func() {
@@ -1077,8 +1089,8 @@ func (w *WebviewWindow) RegisterHook(
 	}
 	w.eventHooks[eventID] = append(w.eventHooks[eventID], windowEventHook)
 	w.eventHooksLock.Unlock()
-	if w.impl != nil {
-		w.impl.on(eventID)
+	if impl := w.windowImpl(); impl != nil {
+		impl.on(eventID)
 	}
 
 	return func() {
@@ -1091,9 +1103,10 @@ func (w *WebviewWindow) RegisterHook(
 }
 
 func (w *WebviewWindow) HandleWindowEvent(id uint) {
-	// Get hooks
+	// Snapshot hooks so a hook cancelling itself cannot mutate the backing
+	// slice underneath this loop.
 	w.eventHooksLock.RLock()
-	hooks := w.eventHooks[id]
+	hooks := slices.Clone(w.eventHooks[id])
 	w.eventHooksLock.RUnlock()
 
 	// Create new WindowEvent
@@ -1821,11 +1834,15 @@ func (w *WebviewWindow) hasEventConsumers(eventID uint) bool {
 }
 
 func (w *WebviewWindow) emit(eventType events.WindowEventType) {
+	w.emitTo(eventType, windowEvents)
+}
+
+func (w *WebviewWindow) emitTo(eventType events.WindowEventType, ch chan<- *windowEvent) {
 	eventID := uint(eventType)
 	if !w.hasEventConsumers(eventID) {
 		return
 	}
-	windowEvents <- &windowEvent{
+	ch <- &windowEvent{
 		WindowID: w.id,
 		EventID:  eventID,
 	}

@@ -43,6 +43,11 @@ func (i *ICoreWebView2Settings3) AddRef() uintptr {
 	return refCounter
 }
 
+func (i *ICoreWebView2Settings3) Release() uintptr {
+	refCounter, _, _ := i.Vtbl.Release.Call(uintptr(unsafe.Pointer(i)))
+	return refCounter
+}
+
 func (i *ICoreWebViewSettings) GetICoreWebView2Settings3() *ICoreWebView2Settings3 {
 	var result *ICoreWebView2Settings3
 

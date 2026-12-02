@@ -44,6 +44,12 @@ func nsScreens() id {
 // applying the same coordinate normalisation and point->pixel scaling as the
 // cgo processScreen + cScreenToScreen pair.
 func processScreen(screen id, isPrimary bool) *Screen {
+	if screen.isNil() {
+		screen = class("NSScreen").send("mainScreen")
+	}
+	if screen.isNil() {
+		return &Screen{}
+	}
 	// scaleFactor is stored as float32 in the cgo struct; round-trip through
 	// float32 so the derived scaling matches bit-for-bit.
 	scaleFactor := float32(get[CGFloat](screen, "backingScaleFactor"))
@@ -148,13 +154,27 @@ func allScreens() []*Screen {
 	return screens
 }
 
+func screenIsPrimary(screen id) bool {
+	if screen.isNil() {
+		screen = class("NSScreen").send("mainScreen")
+	}
+	primaryScreen := nsScreens().send("firstObject")
+	if primaryScreen.isNil() {
+		primaryScreen = class("NSScreen").send("mainScreen")
+	}
+	if screen.isNil() || primaryScreen.isNil() {
+		return false
+	}
+	return get[bool](screen, "isEqual:", primaryScreen)
+}
+
 func getScreenForWindow(window *macosWebviewWindow) (*Screen, error) {
 	var screen *Screen
 	withAutoreleasePool(func() {
 		nsScreen := id(uintptr(window.nsWindow)).send("screen")
-		screen = processScreen(nsScreen, false)
+		screen = processScreen(nsScreen, screenIsPrimary(nsScreen))
 	})
-	return cachedScreenForNativeScreen(globalApplication.Screen, screen)
+	return screen, nil
 }
 
 func getScreenForSystray(systray *macosSystemTray) (*Screen, error) {
@@ -164,7 +184,8 @@ func getScreenForSystray(systray *macosSystemTray) (*Screen, error) {
 	withAutoreleasePool(func() {
 		statusItem := id(uintptr(systray.nsStatusItem))
 		window := statusItem.send("button").send("window")
-		screen = processScreen(window.send("screen"), false)
+		nsScreen := window.send("screen")
+		screen = processScreen(nsScreen, screenIsPrimary(nsScreen))
 	})
-	return cachedScreenForNativeScreen(globalApplication.Screen, screen)
+	return screen, nil
 }

@@ -1,11 +1,14 @@
 package updater
 
 import (
+	"encoding/json"
 	"os"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestLaunchArgumentsRoundTrip(t *testing.T) {
@@ -60,4 +63,59 @@ func TestConfigRefusesNULArguments(t *testing.T) {
 	if err := cfg.validate(); err == nil || !strings.Contains(err.Error(), "NUL") {
 		t.Fatalf("NUL argument validation: %v", err)
 	}
+}
+
+func TestOSLauncherChildRecordsArgv(t *testing.T) {
+	outPath := os.Getenv("WAILS_TEST_RELAUNCH_ARGV_OUT")
+	if outPath == "" {
+		return
+	}
+	// Strip the leading test-filter flag we used to invoke this helper test.
+	var captured []string
+	if idx := slices.Index(os.Args, "--"); idx >= 0 {
+		captured = os.Args[idx+1:]
+	}
+	data, err := json.Marshal(captured)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmp := outPath + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(tmp, outPath); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestOSLauncherDeliversExactArgvToChildProcess(t *testing.T) {
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	outPath := filepath.Join(t.TempDir(), "argv.json")
+	t.Setenv("WAILS_TEST_RELAUNCH_ARGV_OUT", outPath)
+
+	want := []string{"--connect", "gpu with spaces", "--config-root", "/a b/雪", ""}
+	launchArgs := append([]string{"-test.run=^TestOSLauncherChildRecordsArgv$", "--"}, want...)
+	if err := (osLauncher{args: launchArgs}).launch(self); err != nil {
+		t.Fatalf("osLauncher.launch: %v", err)
+	}
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		raw, err := os.ReadFile(outPath)
+		if err == nil {
+			var got []string
+			if err := json.Unmarshal(raw, &got); err != nil {
+				t.Fatalf("unmarshal child argv: %v", err)
+			}
+			if !slices.Equal(got, want) {
+				t.Fatalf("child received argv %q, want %q", got, want)
+			}
+			return
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	t.Fatal("relaunched child process did not record its argv within timeout")
 }

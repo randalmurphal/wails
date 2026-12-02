@@ -10,7 +10,9 @@ import (
 	"os"
 	"os/exec"
 	"runtime"
+	"slices"
 	"testing"
+	"time"
 	"unsafe"
 
 	"github.com/wailsapp/wails/v3/internal/webview2/pkg/edge"
@@ -242,5 +244,161 @@ func TestRebuildWebViewStopsAfterWindowCloses(t *testing.T) {
 		if w.webviewRecoveryAttempts != 1 {
 			t.Fatal("closed window spent a recovery attempt")
 		}
+	}
+}
+
+func TestWindowsAssetResourceFiltersAndURIMatching(t *testing.T) {
+	if got := windowsAssetResourceFilters(false); !slices.Equal(got, []string{"*"}) {
+		t.Fatalf("dev filters = %v, want [*]", got)
+	}
+	wantProd := []string{"http://wails.localhost/*", "http://wails.localhost:*/*"}
+	if got := windowsAssetResourceFilters(true); !slices.Equal(got, wantProd) {
+		t.Fatalf("prod filters = %v, want %v", got, wantProd)
+	}
+
+	cases := []struct {
+		uri  string
+		want bool
+	}{
+		{"http://wails.localhost/", true},
+		{"http://wails.localhost/index.html", true},
+		{"http://wails.localhost:34115/assets/app.js", true},
+		{"http://WAILS.LOCALHOST/index.html", true},
+		{"http://wails.localhost.evil.com/index.html", false},
+		{"http://wails.localhost.evil.com:8080/index.html", false},
+		{"https://wails.localhost/index.html", false},
+		{"http://127.0.0.1:8080/api", false},
+		{"not a uri", false},
+	}
+	for _, tc := range cases {
+		if got := isWailsAssetRequestURI(tc.uri); got != tc.want {
+			t.Errorf("isWailsAssetRequestURI(%q) = %v, want %v", tc.uri, got, tc.want)
+		}
+	}
+}
+
+func TestSetupChromiumConfigErrorIgnoresClosingWindowOnStartup(t *testing.T) {
+	previous := globalApplication
+	globalApplication = &App{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	t.Cleanup(func() { globalApplication = previous })
+
+	w := &windowsWebviewWindow{windowClosing: true}
+	if got := w.setupChromiumConfigError(false, errors.New("E_ABORT")); got {
+		t.Fatal("setupChromiumConfigError(false) = true during window teardown, want false")
+	}
+}
+
+func TestBeginRenderRecoveryEnforcesBudgetPendingAndOrigin(t *testing.T) {
+	previous := globalApplication
+	globalApplication = &App{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	t.Cleanup(func() { globalApplication = previous })
+
+	orig := edge.NewChromium()
+	replacement := edge.NewChromium()
+	w := newTestMenuWindow(t)
+	w.chromium = replacement
+	w.renderRecovery.start(time.Now())
+	t.Cleanup(func() { w.renderRecovery.stop() })
+
+	// A stale queued callback carrying the replaced controller must be ignored.
+	w.beginRenderRecovery(orig, "stale unresponsive")
+	if w.webviewRecoveryAttempts != 0 || w.renderRecovery.active {
+		t.Fatalf("stale controller triggered recovery: attempts=%d active=%v", w.webviewRecoveryAttempts, w.renderRecovery.active)
+	}
+
+	// While another recovery is pending, watchdog recovery must stand down.
+	w.webviewRecoveryPending = true
+	w.beginRenderRecovery(replacement, "while pending")
+	if w.webviewRecoveryAttempts != 0 || w.renderRecovery.active {
+		t.Fatalf("recovery started while pending: attempts=%d active=%v", w.webviewRecoveryAttempts, w.renderRecovery.active)
+	}
+	w.webviewRecoveryPending = false
+
+	// Exhausted budget must refuse watchdog recovery too.
+	w.webviewRecoveryAttempts = maxWebviewRecoveryAttempts
+	w.beginRenderRecovery(replacement, "budget exhausted")
+	if w.renderRecovery.active {
+		t.Fatal("watchdog bypassed exhausted recovery budget")
+	}
+}
+
+func TestNavigationCompletedCallbackGatesRecoveryOnSuccessAndNavID(t *testing.T) {
+	previous := globalApplication
+	globalApplication = &App{
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		impl:   &windowsApp{},
+	}
+	t.Cleanup(func() { globalApplication = previous })
+
+	w := &windowsWebviewWindow{
+		parent:                     &WebviewWindow{id: 7},
+		webviewNavigationCompleted: true,
+		webviewRecoveryAttempts:    2,
+	}
+	w.renderRecovery.start(time.Now())
+	t.Cleanup(func() { w.renderRecovery.stop() })
+	w.renderRecovery.beginEpisode()
+	w.renderRecovery.expectRecoveryNavigation()
+	w.renderRecovery.rebuildStarted()
+
+	makeStartArgs := func(navID uint64) *edge.ICoreWebView2NavigationStartingEventArgs {
+		// ICoreWebView2NavigationStartingEventArgsVtbl: 3 IUnknown + 6 methods + GetNavigationId (slot 9).
+		vtable := new([10]edge.ComProc)
+		vtable[9] = edge.NewComProc(func(_ uintptr, out uintptr) uintptr {
+			*(*uint64)(unsafe.Pointer(out)) = navID
+			return 0
+		})
+		obj := &struct{ vtbl unsafe.Pointer }{vtbl: unsafe.Pointer(vtable)}
+		return (*edge.ICoreWebView2NavigationStartingEventArgs)(unsafe.Pointer(obj))
+	}
+	makeCompleteArgs := func(success bool, navID uint64) *edge.ICoreWebView2NavigationCompletedEventArgs {
+		// ICoreWebView2NavigationCompletedEventArgsVtbl: 3 IUnknown + GetIsSuccess (3) + GetWebErrorStatus (4) + GetNavigationId (5).
+		vtable := new([6]edge.ComProc)
+		vtable[3] = edge.NewComProc(func(_ uintptr, out uintptr) uintptr {
+			if success {
+				*(*int32)(unsafe.Pointer(out)) = 1
+			}
+			return 0
+		})
+		vtable[5] = edge.NewComProc(func(_ uintptr, out uintptr) uintptr {
+			*(*uint64)(unsafe.Pointer(out)) = navID
+			return 0
+		})
+		obj := &struct{ vtbl unsafe.Pointer }{vtbl: unsafe.Pointer(vtable)}
+		return (*edge.ICoreWebView2NavigationCompletedEventArgs)(unsafe.Pointer(obj))
+	}
+	drainWindowEvent := func() {
+		select {
+		case <-windowEvents:
+		default:
+		}
+	}
+
+	// Start recovery navigation 10.
+	w.navigationStarting(nil, makeStartArgs(10))
+
+	// 1. Failed navigation 10 must NOT close the episode, clear rebuildInFlight, or reset attempts.
+	w.navigationCompleted(nil, makeCompleteArgs(false, 10))
+	drainWindowEvent()
+	if !w.renderRecovery.active || !w.renderRecovery.rebuildInFlight || w.webviewRecoveryAttempts != 2 {
+		t.Fatalf("failed navigation closed recovery: active=%v rebuilding=%v attempts=%d",
+			w.renderRecovery.active, w.renderRecovery.rebuildInFlight, w.webviewRecoveryAttempts)
+	}
+
+	// 2. Unrelated earlier navigation 9 succeeding must NOT close recovery.
+	w.navigationCompleted(nil, makeCompleteArgs(true, 9))
+	drainWindowEvent()
+	if !w.renderRecovery.active || !w.renderRecovery.rebuildInFlight || w.webviewRecoveryAttempts != 2 {
+		t.Fatalf("unrelated navigation closed recovery: active=%v rebuilding=%v attempts=%d",
+			w.renderRecovery.active, w.renderRecovery.rebuildInFlight, w.webviewRecoveryAttempts)
+	}
+
+	// 3. Superseding navigation 11 starts and succeeds -> closes recovery and resets budget.
+	w.navigationStarting(nil, makeStartArgs(11))
+	w.navigationCompleted(nil, makeCompleteArgs(true, 11))
+	drainWindowEvent()
+	if w.renderRecovery.active || w.renderRecovery.rebuildInFlight || w.webviewRecoveryAttempts != 0 {
+		t.Fatalf("successful recovery navigation did not complete recovery: active=%v rebuilding=%v attempts=%d",
+			w.renderRecovery.active, w.renderRecovery.rebuildInFlight, w.webviewRecoveryAttempts)
 	}
 }

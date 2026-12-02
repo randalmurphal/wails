@@ -57,6 +57,15 @@ var (
 // append, a trim and a retention sweep over the same two paths.
 var renderForensicsWriteMu sync.Mutex
 
+// renderForensicsDumpMu serialises all calls into dbghelp!MiniDumpWriteDump.
+// DbgHelp is explicitly single-threaded per process; concurrent calls can
+// corrupt memory.
+var renderForensicsDumpMu sync.Mutex
+
+// renderForensicsPIDs coalesces duplicate minidump captures for the same
+// renderer PID when multiple windows hang at the same time.
+var renderForensicsPIDs = renderForensicsPIDLimiter{cooldown: renderForensicsPIDCooldown}
+
 // renderHangCapture is everything the capture goroutine needs, in plain
 // values. Deliberately holds no COM reference and no pointer back into the
 // window: by the time it runs, the controller it describes may already have
@@ -211,7 +220,11 @@ func runRenderHangCapture(capture renderHangCapture) {
 	})
 
 	for _, target := range targets {
-		path := filepath.Join(capture.dir, renderDumpFileName(now, target.PID))
+		if !renderForensicsPIDs.claim(target.PID, time.Now()) {
+			globalApplication.debug("webview2: skipping duplicate concurrent render-hang minidump",
+				"pid", target.PID, "window", capture.window, "episode", capture.episode)
+			continue
+		}
 		record := renderForensicsRecord{
 			Timestamp: time.Now().UTC().Format(time.RFC3339Nano),
 			Event:     renderForensicsEventDump,
@@ -219,9 +232,9 @@ func runRenderHangCapture(capture renderHangCapture) {
 			Window:    capture.window,
 			PID:       target.PID,
 			Kind:      target.Kind,
-			Path:      path,
 		}
-		size, err := writeRenderMiniDump(target.PID, path)
+		path, size, err := writeRenderMiniDump(capture.dir, now, target.PID)
+		record.Path = path
 		if err != nil {
 			record.Result = renderForensicsResultFailed
 			record.Error = err.Error()
@@ -238,16 +251,17 @@ func runRenderHangCapture(capture renderHangCapture) {
 	evictOldRenderDumps(capture.dir)
 }
 
-// writeRenderMiniDump dumps one process to path and returns the bytes written.
-// The dump type is thread stacks plus module/unloaded-module lists — see
-// renderHangMiniDumpType — which is what a hang investigation needs and is
-// small and fast enough to have a chance of finishing before the recovery
-// reaps the target.
-func writeRenderMiniDump(pid uint32, path string) (int64, error) {
+// writeRenderMiniDump dumps one process into an exclusively created file under
+// dir and returns its path and bytes written. All DbgHelp calls are serialized
+// process-wide because MiniDumpWriteDump is not thread-safe.
+func writeRenderMiniDump(dir string, now time.Time, pid uint32) (string, int64, error) {
+	renderForensicsDumpMu.Lock()
+	defer renderForensicsDumpMu.Unlock()
+
 	// Find rather than Call-and-pray: LazyProc.Call panics when the DLL or
 	// the entry point is missing, and this runs on a goroutine.
 	if err := procMiniDumpWriteDump.Find(); err != nil {
-		return 0, fmt.Errorf("dbghelp!MiniDumpWriteDump unavailable: %w", err)
+		return "", 0, fmt.Errorf("dbghelp!MiniDumpWriteDump unavailable: %w", err)
 	}
 	// PROCESS_VM_READ is the part that matters and the part a
 	// LIMITED_INFORMATION fallback could not supply: without it dbghelp
@@ -256,13 +270,13 @@ func writeRenderMiniDump(pid uint32, path string) (int64, error) {
 	handle, err := windows.OpenProcess(
 		windows.PROCESS_QUERY_INFORMATION|windows.PROCESS_VM_READ, false, pid)
 	if err != nil {
-		return 0, fmt.Errorf("OpenProcess(%d): %w", pid, err)
+		return "", 0, fmt.Errorf("OpenProcess(%d): %w", pid, err)
 	}
 	defer func() { _ = windows.CloseHandle(handle) }()
 
-	file, err := os.OpenFile(path, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+	file, path, err := createUniqueRenderDumpFile(dir, now, pid)
 	if err != nil {
-		return 0, fmt.Errorf("create %s: %w", path, err)
+		return path, 0, fmt.Errorf("create %s: %w", path, err)
 	}
 
 	written, _, callErr := procMiniDumpWriteDump.Call(
@@ -270,7 +284,7 @@ func writeRenderMiniDump(pid uint32, path string) (int64, error) {
 		uintptr(pid),
 		file.Fd(),
 		uintptr(renderHangMiniDumpType),
-		0, // ExceptionParam — none; this is a hang, not a crash
+		0, // ExceptionParam - none; this is a hang, not a crash
 		0, // UserStreamParam
 		0, // CallbackParam
 	)
@@ -279,18 +293,18 @@ func writeRenderMiniDump(pid uint32, path string) (int64, error) {
 		// A failed dump leaves a truncated file behind that looks like
 		// evidence and is not.
 		_ = os.Remove(path)
-		return 0, fmt.Errorf("MiniDumpWriteDump(%d): %w", pid, callErr)
+		return path, 0, fmt.Errorf("MiniDumpWriteDump(%d): %w", pid, callErr)
 	}
 	info, statErr := file.Stat()
 	closeErr := file.Close()
 	if closeErr != nil {
-		return 0, fmt.Errorf("close %s: %w", path, closeErr)
+		return path, 0, fmt.Errorf("close %s: %w", path, closeErr)
 	}
 	if statErr != nil {
 		// The dump landed; only its size is unknown.
-		return 0, nil
+		return path, 0, nil
 	}
-	return info.Size(), nil
+	return path, info.Size(), nil
 }
 
 // appendRenderBreadcrumb appends one record to the JSONL log and enforces its

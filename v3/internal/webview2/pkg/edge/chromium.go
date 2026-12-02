@@ -17,6 +17,7 @@ import (
 	"unsafe"
 
 	"github.com/wailsapp/wails/v3/internal/webview2/internal/w32"
+	"github.com/wailsapp/wails/v3/internal/webview2/pkg/combridge"
 	"github.com/wailsapp/wails/v3/internal/webview2/webviewloader"
 	"golang.org/x/sys/windows"
 )
@@ -74,7 +75,6 @@ type Chromium struct {
 	navigationStarting               *ICoreWebView2NavigationStartingEventHandler
 	navigationCompleted              *ICoreWebView2NavigationCompletedEventHandler
 	processFailed                    *ICoreWebView2ProcessFailedEventHandler
-	trySuspendCompleted              *iCoreWebView2TrySuspendCompletedHandler
 
 	environment             *ICoreWebView2Environment
 	webview2RuntimeVersion  string
@@ -95,9 +95,9 @@ type Chromium struct {
 
 	// Callbacks
 	MessageCallback                          func(message string, sender *ICoreWebView2, args *ICoreWebView2WebMessageReceivedEventArgs)
-	MessageWithAdditionalObjectsCallback     func(message string, sender *ICoreWebView2, args *ICoreWebView2WebMessageReceivedEventArgs)
+	MessageWithAdditionalObjectsCallback     func(message string, sender *ICoreWebView2, args *ICoreWebView2WebMessageReceivedEventArgs, additionalObjects *ICoreWebView2ObjectCollectionView)
 	WebResourceRequestedCallback             func(request *ICoreWebView2WebResourceRequest, args *ICoreWebView2WebResourceRequestedEventArgs)
-	NavigationStartingCallback               func(sender *ICoreWebView2)
+	NavigationStartingCallback               func(sender *ICoreWebView2, args *ICoreWebView2NavigationStartingEventArgs)
 	NavigationCompletedCallback              func(sender *ICoreWebView2, args *ICoreWebView2NavigationCompletedEventArgs)
 	ProcessFailedCallback                    func(sender *ICoreWebView2, args *ICoreWebView2ProcessFailedEventArgs)
 	TrySuspendCompletedCallback              func(errorCode uintptr, isSuccessful bool)
@@ -109,10 +109,8 @@ type Chromium struct {
 	MoveFocusRequestedCallback func(reason COREWEBVIEW2_MOVE_FOCUS_REASON) bool
 	CursorChangedCallback      func(cursor HCURSOR, systemCursorID uint32)
 
-	// Error handling. globalErrorCallback reports an error; errorPolicy
-	// decides what happens next when installed by the host.
+	// Error handling
 	globalErrorCallback func(error)
-	errorPolicy         func(error)
 
 	shuttingDown bool
 
@@ -146,7 +144,6 @@ func NewChromium() *Chromium {
 	e.navigationStarting = newICoreWebView2NavigationStartingEventHandler(e)
 	e.navigationCompleted = newICoreWebView2NavigationCompletedEventHandler(e)
 	e.processFailed = newICoreWebView2ProcessFailedEventHandler(e)
-	e.trySuspendCompleted = newICoreWebView2TrySuspendCompletedHandler(e)
 	e.containsFullScreenElementChanged = newICoreWebView2ContainsFullScreenElementChangedEventHandler(e)
 	/*
 		// Pinner seems to panic in some cases as reported on Discord, maybe during shutdown when GC detects pinned objects
@@ -187,7 +184,6 @@ func (e *Chromium) ShuttingDown() {
 	e.MoveFocusRequestedCallback = nil
 	e.CursorChangedCallback = nil
 	e.globalErrorCallback = globalErrorHandler
-	e.errorPolicy = nil
 }
 
 // IsShuttingDown reports whether the host has announced that this instance is
@@ -220,10 +216,6 @@ func (e *Chromium) errorCallback(err error) {
 	if e.globalErrorCallback != nil {
 		e.globalErrorCallback(err)
 	}
-	if e.errorPolicy != nil {
-		e.errorPolicy(err)
-		return
-	}
 	os.Exit(1)
 }
 
@@ -231,13 +223,6 @@ func (e *Chromium) SetErrorCallback(callback func(error)) {
 	if callback != nil {
 		e.globalErrorCallback = callback
 	}
-}
-
-// SetErrorPolicy installs the host's decision function for fatal startup
-// errors reported through errorCallback. When nil, errorCallback retains the
-// default os.Exit(1) behaviour.
-func (e *Chromium) SetErrorPolicy(policy func(error)) {
-	e.errorPolicy = policy
 }
 
 func (e *Chromium) SetCursorChangedCallback(callback func(cursor HCURSOR, systemCursorID uint32)) {
@@ -248,9 +233,14 @@ func (e *Chromium) SetCursorChangedCallback(callback func(cursor HCURSOR, system
 
 // Embed retains the fatal startup behaviour for callers that require a webview.
 func (e *Chromium) Embed(hwnd uintptr) bool {
+	// Capture the error callback before EmbedWithError's failure defer calls
+	// Close(), which resets callbacks so WebView2 cannot retain host closures.
+	cb := e.globalErrorCallback
 	if err := e.EmbedWithError(hwnd); err != nil {
-		e.errorCallback(err)
-		return false
+		if cb != nil {
+			cb(err)
+		}
+		os.Exit(1)
 	}
 	return true
 }
@@ -780,7 +770,7 @@ func (e *Chromium) MessageReceived(sender *ICoreWebView2, args *ICoreWebView2Web
 		return 0
 	}
 
-	if e.hasGetAdditionalObjects {
+	if e.hasGetAdditionalObjects && e.MessageWithAdditionalObjectsCallback != nil {
 		obj, err := args.GetAdditionalObjects()
 		if err != nil {
 			// Fall back to delivering the plain string message below rather
@@ -789,13 +779,13 @@ func (e *Chromium) MessageReceived(sender *ICoreWebView2, args *ICoreWebView2Web
 			obj = nil
 		}
 
-		if obj != nil && e.MessageWithAdditionalObjectsCallback != nil {
+		if obj != nil {
 			defer obj.Release()
-			e.MessageWithAdditionalObjectsCallback(message, sender, args)
-		} else if e.MessageCallback != nil {
-			e.MessageCallback(message, sender, args)
+			e.MessageWithAdditionalObjectsCallback(message, sender, args, obj)
+			return 0
 		}
-	} else if e.MessageCallback != nil {
+	}
+	if e.MessageCallback != nil {
 		e.MessageCallback(message, sender, args)
 	}
 	return 0
@@ -990,6 +980,11 @@ func (e *Chromium) GetController() *ICoreWebView2Controller {
 	return e.controller
 }
 
+// WebView returns the active ICoreWebView2 interface, or nil when unready or closed.
+func (e *Chromium) WebView() *ICoreWebView2 {
+	return e.webview
+}
+
 // IsReady reports whether the WebView2 controller has been fully initialised.
 // e.controller is assigned partway through CreateCoreWebView2ControllerCompleted,
 // before the controller's COM setup has finished, so a non-nil controller is
@@ -1007,9 +1002,9 @@ func boolToInt(input bool) int {
 	return 0
 }
 
-func (e *Chromium) NavigationStarting(sender *ICoreWebView2, _ *IUnknown) uintptr {
+func (e *Chromium) NavigationStarting(sender *ICoreWebView2, args *ICoreWebView2NavigationStartingEventArgs) uintptr {
 	if !e.shuttingDown && e.NavigationStartingCallback != nil {
-		e.NavigationStartingCallback(sender)
+		e.NavigationStartingCallback(sender, args)
 	}
 	return 0
 }
@@ -1028,13 +1023,6 @@ func (e *Chromium) ProcessFailed(sender *ICoreWebView2, args *ICoreWebView2Proce
 	return 0
 }
 
-func (e *Chromium) TrySuspendCompleted(errorCode uintptr, isSuccessful bool) uintptr {
-	if !e.shuttingDown && e.TrySuspendCompletedCallback != nil {
-		e.TrySuspendCompletedCallback(errorCode, isSuccessful)
-	}
-	return 0
-}
-
 // TrySuspend asks the browser to suspend the WebView, dropping most of
 // its renderer and compositor memory. The WebView must be hidden first
 // (call Hide()); a visible WebView fails with ERROR_INVALID_STATE. The
@@ -1049,7 +1037,14 @@ func (e *Chromium) TrySuspend() error {
 		return errors.New("ICoreWebView2_3 unavailable (WebView2 Runtime too old)")
 	}
 	defer wv3.Release()
-	return wv3.TrySuspend(e.trySuspendCompleted)
+	callback := combridge.New[trySuspendCompletion](trySuspendCompletionFunc(func(errorCode int32, isSuccessful int32) {
+		if e.shuttingDown || e.TrySuspendCompletedCallback == nil {
+			return
+		}
+		e.TrySuspendCompletedCallback(uintptr(uint32(errorCode)), isSuccessful != 0)
+	}))
+	defer callback.Close()
+	return wv3.TrySuspend(callback.Ref())
 }
 
 // Resume resumes a suspended WebView. Success no-op when not suspended.

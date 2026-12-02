@@ -4,9 +4,9 @@ package application
 
 import (
 	"fmt"
-	"os"
 	"time"
 
+	"github.com/wailsapp/wails/v3/internal/webview2/pkg/edge"
 	"github.com/wailsapp/wails/v3/pkg/w32"
 )
 
@@ -151,6 +151,7 @@ func (w *windowsWebviewWindow) renderStandDownInputs() renderStandDownInputs {
 	in := renderStandDownInputs{
 		hasHandle:       w.hwnd != 0,
 		controllerReady: w.chromium != nil && w.chromium.IsReady(),
+		recoveryPending: w.webviewRecoveryPending,
 	}
 	if in.hasHandle && w.renderRecovery.suspended {
 		in.visibleWhileSuspended = !w.isMinimised() && w.isVisible()
@@ -206,7 +207,7 @@ func (w *windowsWebviewWindow) renderPingTick(cycle uint64) {
 				"windowStyle", w.windowStyleHex())
 		}
 	case renderTickRecover:
-		w.beginRenderRecovery(fmt.Sprintf(
+		w.beginRenderRecovery(w.chromium, fmt.Sprintf(
 			"renderer ran no script for %s (%d consecutive liveness pings unanswered)",
 			outcome.silent.Round(time.Second), outcome.missed))
 	case renderTickPing:
@@ -299,30 +300,44 @@ func (w *windowsWebviewWindow) renderNonPongReceived(sent uint64) {
 // controller rebuild, which reaps the hung process tree.
 //
 // Main thread only.
-func (w *windowsWebviewWindow) beginRenderRecovery(reason string) {
+func (w *windowsWebviewWindow) beginRenderRecovery(origin *edge.Chromium, reason string) {
+	if w.isWindowTearingDown() || w.webviewRecoveryPending {
+		return
+	}
+	if origin != nil && w.chromium != origin {
+		globalApplication.debug("webview2: render recovery ignored for replaced controller",
+			"window", w.parent.id, "signal", reason)
+		return
+	}
 	r := &w.renderRecovery
 	if !r.running {
 		globalApplication.debug("webview2: render recovery ignored; watchdog not running",
 			"window", w.parent.id, "signal", reason)
 		return
 	}
-	episode, opened := r.beginEpisode()
-	if !opened {
+	if r.active {
 		globalApplication.debug("webview2: render recovery already in progress",
-			"window", w.parent.id, "episode", episode, "signal", reason)
+			"window", w.parent.id, "episode", r.episode, "signal", reason)
 		return
 	}
-	globalApplication.error("webview2: render recovery episode %d started for window %v: %s",
-		episode, w.parent.id, reason)
+	if !w.beginWebviewRecovery() {
+		globalApplication.error(
+			"webview2: render recovery budget exhausted (%d consecutive attempts without recovery) for window %v: %s",
+			maxWebviewRecoveryAttempts, w.parent.id, reason)
+		return
+	}
+	episode, opened := r.beginEpisode()
+	if !opened {
+		return
+	}
+	globalApplication.error("webview2: render recovery episode %d started for window %v (attempt %d of %d): %s",
+		episode, w.parent.id, w.webviewRecoveryAttempts, maxWebviewRecoveryAttempts, reason)
 
 	// Before anything below: every path out of here ends, sooner or later, in
 	// rebuildWebView closing the controller and reaping the WebView2 process
-	// tree — the wedged renderer with it. Right now that renderer is stuck but
-	// alive and dumpable, and there is at least renderRecoveryNavigateDeadline
-	// (usually much more) before it is gone. Three incidents of this class
-	// have been "recovered" with no forensic artifact at all; this is where
-	// that stops. The COM enumeration is synchronous and cheap; the dumps run
-	// on a goroutine and cannot delay the recovery.
+	// tree. Capture forensics while the stuck renderer process is still alive
+	// and dumpable; COM enumeration is synchronous and the dumps run on a
+	// goroutine so recovery is not delayed.
 	w.captureRenderHang(episode, reason)
 
 	if w.chromium == nil || !w.chromium.IsReady() {
@@ -346,9 +361,40 @@ func (w *windowsWebviewWindow) beginRenderRecovery(reason string) {
 		"episode", episode,
 		"url", url,
 		"deadline", renderRecoveryNavigateDeadline.String())
-	w.chromium.Navigate(url)
+	navController := w.chromium
+	r.expectRecoveryNavigation()
+	navController.Navigate(url)
+	w.setWebviewSuspended(false)
+	r.recoveryProbeTimer = time.AfterFunc(renderRecoveryProbeDelay, func() {
+		InvokeAsync(func() { w.sendRenderRecoveryProbe(episode, navController) })
+	})
 	r.navigateTimer = time.AfterFunc(renderRecoveryNavigateDeadline, func() {
-		InvokeAsync(func() { w.renderRecoveryDeadlineExpired(episode) })
+		InvokeAsync(func() { w.renderRecoveryDeadlineExpired(episode, navController) })
+	})
+}
+
+// sendRenderRecoveryProbe checks whether a slow-loading recovery navigation has
+// already committed a live document running script before the full navigate
+// deadline expires, avoiding unnecessary controller rebuilds when subresources
+// delay NavigationCompleted.
+func (w *windowsWebviewWindow) sendRenderRecoveryProbe(episode uint64, origin *edge.Chromium) {
+	if w.isWindowTearingDown() || w.webviewRecoveryPending {
+		return
+	}
+	if origin == nil || w.chromium != origin || !w.chromium.IsReady() {
+		return
+	}
+	if !w.renderRecovery.acceptRecoveryProbe(episode) {
+		return
+	}
+	_ = origin.EvalWithCompletion(renderRecoveryProbeScript, func(errorCode uintptr, result string) {
+		if w.isWindowTearingDown() || w.chromium != origin {
+			return
+		}
+		if w.renderRecovery.recordRecoveryProbeResult(episode, errorCode, result) {
+			w.renderNavigationCommitted()
+			w.resetWebviewRecoveryBudget()
+		}
 	})
 }
 
@@ -372,10 +418,16 @@ func (w *windowsWebviewWindow) endRenderRecovery(reason string) {
 }
 
 // renderRecoveryDeadlineExpired escalates an episode whose re-navigation
-// never committed. Re-checks the episode state on the main thread: the
-// deadline can already have been cancelled, or superseded by a later
-// episode, while this callback was in flight.
-func (w *windowsWebviewWindow) renderRecoveryDeadlineExpired(episode uint64) {
+// never committed. Re-checks the episode state and controller identity on the
+// main thread: the deadline can already have been cancelled, or the controller
+// replaced, while this callback was in flight.
+func (w *windowsWebviewWindow) renderRecoveryDeadlineExpired(episode uint64, origin *edge.Chromium) {
+	if w.isWindowTearingDown() || w.webviewRecoveryPending {
+		return
+	}
+	if origin != nil && w.chromium != origin {
+		return
+	}
 	if !w.renderRecovery.acceptNavigateDeadline(episode) {
 		globalApplication.debug("webview2: render recovery deadline fired for a closed episode",
 			"window", w.parent.id, "episode", episode)
@@ -383,102 +435,6 @@ func (w *windowsWebviewWindow) renderRecoveryDeadlineExpired(episode uint64) {
 	}
 	w.rebuildWebViewWithReason(fmt.Sprintf(
 		"renderer unresponsive; re-navigation did not commit within %s", renderRecoveryNavigateDeadline))
-}
-
-// WebView2 error policy — the host half of edge.Chromium.SetErrorPolicy.
-//
-// edge reports errors it cannot recover from itself and no longer decides
-// whether the process survives them; every one of them used to end in
-// os.Exit(1). The 2026-08-18 incident is what that costs: a rebuild triggered
-// by the escalation above had its CreateCoreWebView2Controller aborted with
-// E_ABORT (0x80004004) because the user closed the window while it ran, and
-// the app vanished. Closing a window is not a crash.
-//
-// The classification is in classifyWebviewError (renderwatch_state.go); this
-// carries it out.
-
-const (
-	webviewFatalStartupMessage = "The application could not start: its WebView2 view failed to initialise."
-	webviewFatalRuntimeMessage = "The WebView2 view stopped responding and could not be recovered. " +
-		"The application has to close."
-)
-
-// webviewErrorReported is installed on every Chromium this window owns. It
-// runs on the COM/main thread, where a modal message box is both safe and the
-// point: a fatal WebView2 failure must never be a silent vanish.
-func (w *windowsWebviewWindow) webviewErrorReported(err error) {
-	in := webviewErrorInputs{
-		shuttingDown:     w.webviewTearingDown(),
-		controllerReady:  w.chromium != nil && w.chromium.IsReady(),
-		rebuildInFlight:  w.renderRecovery.rebuildInFlight,
-		rebuildRetryUsed: w.renderRecovery.rebuildRetryUsed,
-	}
-	switch classifyWebviewError(in) {
-	case webviewErrorIgnore:
-		globalApplication.info("webview2: error during teardown, ignored",
-			"window", w.parent.id, "error", err.Error())
-	case webviewErrorRetryRebuild:
-		w.renderRecovery.useRebuildRetry()
-		globalApplication.error("webview2: controller rebuild failed for window %v (%v); retrying once in %s",
-			w.parent.id, err, webviewRebuildRetryDelay)
-		// Not inline: this fires from inside the failed creation, which is
-		// itself inside rebuildWebView's nested message pump. The retry has to
-		// start after that call has unwound.
-		time.AfterFunc(webviewRebuildRetryDelay, func() {
-			InvokeAsync(w.retryWebviewRebuild)
-		})
-	case webviewErrorFatalStartup:
-		w.fatalWebviewError(webviewFatalStartupMessage, err)
-	case webviewErrorFatalRuntime:
-		w.fatalWebviewError(webviewFatalRuntimeMessage, err)
-	}
-}
-
-// webviewTearingDown reports whether this window is on its way out, in which
-// case a reported error is teardown noise. Two independent facts, because
-// either can be true first: the host announces the teardown to the controller
-// (WM_CLOSE), and the HWND stops existing (WM_DESTROY and everything after).
-func (w *windowsWebviewWindow) webviewTearingDown() bool {
-	if w.chromium == nil || w.chromium.IsShuttingDown() {
-		return true
-	}
-	return w.hwnd == 0 || !w32.IsWindow(w.hwnd)
-}
-
-// retryWebviewRebuild runs the one retry a failed rebuild gets, on the main
-// thread. Everything it re-checks can have changed during the delay: the
-// window can have been closed, and the rebuild can have completed after all
-// (a creation error is not always terminal — the composition-hosting fallback
-// reports one and then succeeds on the HWND path).
-func (w *windowsWebviewWindow) retryWebviewRebuild() {
-	if w.webviewTearingDown() {
-		return
-	}
-	if !w.renderRecovery.rebuildInFlight {
-		globalApplication.debug("webview2: rebuild retry skipped; the controller recovered",
-			"window", w.parent.id)
-		return
-	}
-	w.rebuildWebViewWithReason("retrying a controller rebuild that failed")
-}
-
-// fatalWebviewError ends the process the only defensible way: after telling
-// the user why. The message box blocks the main thread deliberately — the
-// alternative is the window disappearing with no explanation, which is the
-// behaviour this replaces.
-func (w *windowsWebviewWindow) fatalWebviewError(message string, err error) {
-	globalApplication.error("webview2: unrecoverable error for window %v: %s: %v",
-		w.parent.id, message, err)
-	owner := w.hwnd
-	if owner != 0 && !w32.IsWindow(owner) {
-		owner = 0
-	}
-	caption := globalApplication.options.Name
-	if caption == "" {
-		caption = "Application"
-	}
-	w32.MessageBox(owner, message+"\n\n"+err.Error(), caption, w32.MB_OK|w32.MB_ICONERROR)
-	os.Exit(1)
 }
 
 // The "rebuilding" indicator.

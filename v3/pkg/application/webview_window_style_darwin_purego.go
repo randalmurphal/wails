@@ -135,5 +135,6 @@ func (w *macosWebviewWindow) setFrameless(frameless bool) {
 		if usesNativeMacFramelessFrame(macOptions) {
 			w.applyWindowButtonStates()
 		}
+		w.win().send("setOpaque:", macWindowShouldBeOpaque(w.parent.options, w.parent.notchWindow != nil))
 	})
 }

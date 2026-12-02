@@ -5,8 +5,32 @@ package edge
 import (
 	"unsafe"
 
+	"github.com/wailsapp/wails/v3/internal/webview2/pkg/combridge"
 	"golang.org/x/sys/windows"
 )
+
+// trySuspendCompletion bridges ICoreWebView2TrySuspendCompletedHandler through
+// combridge so COM QueryInterface and AddRef/Release follow standard COM rules
+// and keep the completion closure alive until WebView2 makes its final Release.
+type trySuspendCompletion interface {
+	Complete(errorCode int32, isSuccessful int32)
+}
+
+type trySuspendCompletionFunc func(errorCode int32, isSuccessful int32)
+
+func (f trySuspendCompletionFunc) Complete(errorCode int32, isSuccessful int32) {
+	f(errorCode, isSuccessful)
+}
+
+func init() {
+	combridge.RegisterVTable[combridge.IUnknown, trySuspendCompletion](
+		"{00f206a7-9d17-4605-91f6-4e8e4de192e3}",
+		func(this uintptr, errorCode int32, isSuccessful int32) uintptr {
+			combridge.Resolve[trySuspendCompletion](this).Complete(errorCode, isSuccessful)
+			return 0
+		},
+	)
+}
 
 type iCoreWebView2_3Vtbl struct {
 	iCoreWebView2_2Vtbl
@@ -61,11 +85,12 @@ func (i *ICoreWebView2_3) SetVirtualHostNameToFolderMapping(hostName, folderPath
 // (script, layout and rendering stop; most renderer caches are purged).
 // The controller's IsVisible must already be false - a visible WebView
 // fails with ERROR_INVALID_STATE. The outcome is delivered through
-// handler; the HRESULT here only covers dispatching the request.
-func (i *ICoreWebView2_3) TrySuspend(handler *iCoreWebView2TrySuspendCompletedHandler) error {
+// handlerRef (a COM ICoreWebView2TrySuspendCompletedHandler*); the HRESULT
+// here only covers dispatching the request.
+func (i *ICoreWebView2_3) TrySuspend(handlerRef uintptr) error {
 	hr, _, _ := i.vtbl.TrySuspend.Call(
 		uintptr(unsafe.Pointer(i)),
-		uintptr(unsafe.Pointer(handler)),
+		handlerRef,
 	)
 	if windows.Handle(hr) != windows.S_OK {
 		return windows.Errno(hr)

@@ -2,22 +2,6 @@
 
 package application
 
-import "errors"
-
-// cachedScreenForNativeScreen maps the physical values returned directly by
-// NSScreen back to the ScreenManager's laid-out DIP value. cScreenToScreen /
-// processScreen deliberately prepare physical coordinates for LayoutScreens;
-// returning them directly would expose pixel-sized Bounds and WorkArea on
-// Retina displays.
-func cachedScreenForNativeScreen(manager *ScreenManager, native *Screen) (*Screen, error) {
-	if manager != nil && native != nil {
-		if screen := manager.GetByID(native.ID); screen != nil {
-			return screen, nil
-		}
-	}
-	return nil, errors.New("screen not found")
-}
-
 func (m *macosApp) getPrimaryScreen() (*Screen, error) {
 	if m.parent.Screen.GetPrimary() == nil {
 		if err := m.processAndCacheScreens(); err != nil {

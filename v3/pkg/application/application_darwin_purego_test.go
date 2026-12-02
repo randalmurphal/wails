@@ -8,58 +8,83 @@ import (
 	"github.com/wailsapp/wails/v3/pkg/events"
 )
 
-func TestMacosAppOnRecordsListener(t *testing.T) {
-	eventID := uint(events.Mac.ApplicationDidFinishLaunching)
-	other := uint(events.Mac.ApplicationDidHide)
-	if other == eventID {
-		t.Skip("test event ids must differ")
-	}
+func TestMacosPuregoPushAppEventGatesUnregisteredEvents(t *testing.T) {
+	eventID := events.Mac.ApplicationDidFinishLaunching
+	updateID := events.Mac.ApplicationDidUpdate
 
-	appEventListeners.Delete(eventID)
-	appEventListeners.Delete(other)
+	appEventListeners.Delete(uint(eventID))
+	appEventListeners.Delete(uint(updateID))
+	prevCount := windowEventForwardingCount.Swap(0)
 	t.Cleanup(func() {
-		appEventListeners.Delete(eventID)
-		appEventListeners.Delete(other)
+		appEventListeners.Delete(uint(eventID))
+		appEventListeners.Delete(uint(updateID))
+		windowEventForwardingCount.Store(prevCount)
 	})
 
-	app := &macosApp{}
-	app.on(eventID)
+	ch := make(chan *ApplicationEvent, 4)
 
-	if _, ok := appEventListeners.Load(eventID); !ok {
-		t.Fatalf("macosApp.on(%d) did not record the listener", eventID)
-	}
-	if _, ok := appEventListeners.Load(other); ok {
-		t.Fatalf("macosApp.on(%d) recorded unrelated event %d", eventID, other)
+	// Unregistered application update ticks must not enqueue onto applicationEvents.
+	pushAppEventTo(updateID, nil, ch)
+	if len(ch) != 0 {
+		t.Fatalf("pushAppEventTo queued %d unregistered events, want 0", len(ch))
 	}
 
-	// hasAppListener honors the recorded table (mirroring cgo hasListeners).
-	if !hasAppListener(eventID) {
-		t.Fatalf("hasAppListener(%d) = false, want true", eventID)
+	// Window event forwarding must not open the gate for unregistered app events.
+	registerWindowEventForwarding()
+	pushAppEventTo(updateID, nil, ch)
+	if len(ch) != 0 {
+		t.Fatalf("pushAppEventTo queued %d app events under window forwarding, want 0", len(ch))
 	}
-	if hasAppListener(other) {
-		t.Fatalf("hasAppListener(%d) = true, want false for unregistered event", other)
-	}
+	unregisterWindowEventForwarding()
 
+	// Registering a listener opens the production enqueue boundary for that event only.
+	(&macosApp{}).on(uint(eventID))
+	pushAppEventTo(eventID, nil, ch)
+	if len(ch) != 1 {
+		t.Fatalf("pushAppEventTo queued %d registered events, want 1", len(ch))
+	}
+	if ev := <-ch; ev.Id != uint(eventID) {
+		t.Fatalf("queued event id = %d, want %d", ev.Id, eventID)
+	}
+	pushAppEventTo(updateID, nil, ch)
+	if len(ch) != 0 {
+		t.Fatalf("pushAppEventTo queued unrelated event %d", updateID)
+	}
+}
+
+func TestMacosPuregoWindowForwardingRefcountRestoresFiltering(t *testing.T) {
 	winEvent := uint(events.Mac.WindowDidResize)
 	appEventListeners.Delete(winEvent)
-	prevForwarding := windowEventForwardingEnabled.Swap(false)
+	prevCount := windowEventForwardingCount.Swap(0)
 	t.Cleanup(func() {
 		appEventListeners.Delete(winEvent)
-		windowEventForwardingEnabled.Store(prevForwarding)
+		windowEventForwardingCount.Store(prevCount)
 	})
+
 	if hasWindowListener(winEvent) {
-		t.Fatalf("hasWindowListener(%d) = true, want false with forwarding disabled", winEvent)
+		t.Fatal("hasWindowListener returned true with forwarding count 0 and no listeners")
 	}
-	windowEventForwardingEnabled.Store(true)
+
+	registerWindowEventForwarding()
+	registerWindowEventForwarding()
 	if !hasWindowListener(winEvent) {
-		t.Fatalf("hasWindowListener(%d) = false, want true with forwarding enabled", winEvent)
+		t.Fatal("hasWindowListener returned false with two forwarding windows")
 	}
-	if hasAppListener(other) {
-		t.Fatalf("windowEventForwardingEnabled unexpectedly enabled unregistered app event %d", other)
+
+	unregisterWindowEventForwarding()
+	if !hasWindowListener(winEvent) {
+		t.Fatal("hasWindowListener disabled prematurely with one forwarding window left")
 	}
-	windowEventForwardingEnabled.Store(false)
+
+	unregisterWindowEventForwarding()
+	// Extra unregister must floor at zero without underflowing.
+	unregisterWindowEventForwarding()
+	if hasWindowListener(winEvent) {
+		t.Fatal("hasWindowListener remained true after last forwarding window closed")
+	}
+
 	(&macosWebviewWindow{}).on(winEvent)
 	if !hasWindowListener(winEvent) {
-		t.Fatalf("hasWindowListener(%d) = false after macosWebviewWindow.on", winEvent)
+		t.Fatal("hasWindowListener returned false after explicit macosWebviewWindow.on")
 	}
 }

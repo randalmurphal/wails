@@ -8,40 +8,45 @@ import (
 	"unicode/utf8"
 )
 
-func TestCachedScreenForNativeScreenReturnsLaidOutDIPScreen(t *testing.T) {
-	cached := &Screen{
-		ID:       "1",
-		Name:     "Built-in Retina Display",
-		ScaleFactor: 2,
-		Bounds:   Rect{X: 0, Y: 0, Width: 1470, Height: 956},
-		WorkArea: Rect{X: 0, Y: 33, Width: 1470, Height: 923},
-	}
-	manager := &ScreenManager{screens: []*Screen{cached}}
-	native := &Screen{
-		ID:       "1",
-		Name:     "Built-in Retina Display",
-		ScaleFactor: 2,
-		Bounds:   Rect{X: 0, Y: 0, Width: 2940, Height: 1912},
-		WorkArea: Rect{X: 0, Y: 66, Width: 2940, Height: 1846},
+// TestAllScreensReturnDIPAndPhysicalGeometry verifies that native NSScreen
+// conversion directly emits canonical DIP Bounds/WorkArea and scaled
+// PhysicalBounds/PhysicalWorkArea without needing an async cache lookup.
+func TestAllScreensReturnDIPAndPhysicalGeometry(t *testing.T) {
+	screens := allScreens()
+	if len(screens) == 0 {
+		t.Skip("no screens attached (headless)")
 	}
 
-	got, err := cachedScreenForNativeScreen(manager, native)
-	if err != nil {
-		t.Fatalf("cachedScreenForNativeScreen: %v", err)
+	primaryCount := 0
+	for i, s := range screens {
+		if s.IsPrimary {
+			primaryCount++
+		}
+		if s.Bounds.Width <= 0 || s.Bounds.Height <= 0 {
+			t.Errorf("screen %d: non-positive DIP bounds %+v", i, s.Bounds)
+		}
+		if s.WorkArea.Width <= 0 || s.WorkArea.Height <= 0 {
+			t.Errorf("screen %d: non-positive DIP workArea %+v", i, s.WorkArea)
+		}
+		if s.WorkArea.Width > s.Bounds.Width || s.WorkArea.Height > s.Bounds.Height {
+			t.Errorf("screen %d: workArea %+v exceeds DIP bounds %+v", i, s.WorkArea, s.Bounds)
+		}
+		if s.ScaleFactor <= 0 {
+			t.Errorf("screen %d: invalid scaleFactor %v", i, s.ScaleFactor)
+		}
+		wantPhysW := int(float64(s.Bounds.Width) * float64(s.ScaleFactor))
+		wantPhysH := int(float64(s.Bounds.Height) * float64(s.ScaleFactor))
+		if s.PhysicalBounds.Width != wantPhysW || s.PhysicalBounds.Height != wantPhysH {
+			t.Errorf("screen %d: PhysicalBounds=%dx%d, want %dx%d (DIP=%dx%d scale=%v)",
+				i, s.PhysicalBounds.Width, s.PhysicalBounds.Height, wantPhysW, wantPhysH,
+				s.Bounds.Width, s.Bounds.Height, s.ScaleFactor)
+		}
+		if s.X != s.Bounds.X || s.Y != s.Bounds.Y {
+			t.Errorf("screen %d: X/Y (%d,%d) disagrees with Bounds (%d,%d)", i, s.X, s.Y, s.Bounds.X, s.Bounds.Y)
+		}
 	}
-	if got != cached {
-		t.Fatalf("got screen %p, want cached DIP screen %p", got, cached)
-	}
-	if got.WorkArea.Width != 1470 || got.WorkArea.Height != 923 {
-		t.Fatalf("WorkArea = %+v, want Retina-normalised 1470x923", got.WorkArea)
-	}
-}
-
-func TestCachedScreenForNativeScreenRejectsUncachedScreen(t *testing.T) {
-	manager := &ScreenManager{screens: []*Screen{{ID: "known"}}}
-
-	if _, err := cachedScreenForNativeScreen(manager, &Screen{ID: "unknown"}); err == nil {
-		t.Fatal("expected uncached native screen to return an error")
+	if primaryCount != 1 {
+		t.Fatalf("found %d primary screens, want 1", primaryCount)
 	}
 }
 

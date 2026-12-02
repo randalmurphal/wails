@@ -104,8 +104,7 @@ func (l osLauncher) launch(path string) error {
 	cmd.Stdin = nil
 	cmd.Stdout = nil
 	cmd.Stderr = nil
-	applyDetachAttrs(cmd)
-	return cmd.Start()
+	return startRelaunchedApp(cmd)
 }
 
 func relaunchCommand(path string, args []string, goos string) *exec.Cmd {
@@ -196,7 +195,6 @@ func runHelperSwap(target, newPath string, parentPID int, logPath string, wait p
 			// running application is worse than briefly overlapping with a
 			// parent that is still shutting down, so relaunch the intact
 			// original and let the parent finish exiting.
-			clearHelperEnv()
 			if err := l.launch(target); err != nil {
 				lg.logf("relaunch original failed: %v", err)
 			} else {
@@ -205,10 +203,6 @@ func runHelperSwap(target, newPath string, parentPID int, logPath string, wait p
 			return 17
 		}
 	}
-
-	// The parent has exited. Clear helper mode before backup or replacement
-	// so both the new application and any recovered original boot normally.
-	clearHelperEnv()
 
 	// Re-validate the payload now the wait is over. The stat at the top of this
 	// function ran before the parent quit, and the parent spends that interval

@@ -16,6 +16,13 @@ type IUnknown struct {
 	Vtbl *IUnknownVtbl
 }
 
+func (u *IUnknown) Release() uint32 {
+	if u == nil {
+		return 0
+	}
+	return u.Vtbl.CallRelease(unsafe.Pointer(u))
+}
+
 type IUnknownVtbl struct {
 	QueryInterface ComProc
 	AddRef         ComProc

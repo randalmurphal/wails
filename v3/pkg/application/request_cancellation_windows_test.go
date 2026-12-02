@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"testing"
 
+	"github.com/wailsapp/wails/v3/internal/assetserver"
 	"github.com/wailsapp/wails/v3/internal/assetserver/webview"
 )
 
@@ -210,7 +211,7 @@ func TestWindowsCancellationKeepaliveContextLossReleasesAfterHandler(t *testing.
 	}
 }
 
-func TestWindowsCancellationNetworkEnableZeroBuffers(t *testing.T) {
+func TestWindowsCancellationNetworkEnableMinimalBuffers(t *testing.T) {
 	c, f := cancellationFixture(t)
 	var setupErr error
 	c.enableSession("", func(err error) { setupErr = err })
@@ -224,17 +225,27 @@ func TestWindowsCancellationNetworkEnableZeroBuffers(t *testing.T) {
 	if err := json.Unmarshal([]byte(f.calls[0].params), &params); err != nil {
 		t.Fatalf("unmarshal Network.enable params: %v", err)
 	}
-	for _, key := range []string{"maxTotalBufferSize", "maxResourceBufferSize", "maxPostDataSize"} {
+	want := map[string]int{
+		"maxTotalBufferSize":    0,
+		"maxResourceBufferSize": 0,
+		"maxPostDataSize":       1,
+	}
+	for key, expected := range want {
 		val, ok := params[key]
-		if !ok || val != 0 {
-			t.Errorf("Network.enable param %q = %d (present=%v), want 0", key, val, ok)
+		if !ok || val != expected {
+			t.Errorf("Network.enable param %q = %d (present=%v), want %d", key, val, ok, expected)
 		}
 	}
 }
 
 func TestWindowsCancellationDisabledSkipsDevToolsSession(t *testing.T) {
 	previous := globalApplication
-	globalApplication = &App{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	// Non-nil assets is required so this test exercises the
+	// DisableRequestCancellation guard rather than exiting via assets == nil.
+	globalApplication = &App{
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		assets: &assetserver.AssetServer{},
+	}
 	t.Cleanup(func() { globalApplication = previous })
 
 	w := &windowsWebviewWindow{

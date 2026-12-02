@@ -90,3 +90,70 @@ func TestStartHelperWindowsJobProcess(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestStartRelaunchedAppWindowsJobs(t *testing.T) {
+	for _, tt := range []struct {
+		name  string
+		flags uint32
+	}{
+		{"benign job forbids breakaway", 0},
+		{"kill on close forbids breakaway", windows.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE},
+		{"kill on close allows breakaway", windows.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | windows.JOB_OBJECT_LIMIT_BREAKAWAY_OK},
+		{"kill on close allows silent breakaway", windows.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | windows.JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			self, err := os.Executable()
+			if err != nil {
+				t.Fatal(err)
+			}
+			cmd := exec.Command(self, "-test.run=^TestStartRelaunchedAppWindowsJobProcess$")
+			cmd.Env = append(os.Environ(), "WAILS_TEST_RELAUNCH_JOB_FLAGS="+strconv.FormatUint(uint64(tt.flags), 10))
+			if output, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("relaunch job subprocess: %v\n%s", err, output)
+			}
+		})
+	}
+}
+
+func TestStartRelaunchedAppWindowsJobProcess(t *testing.T) {
+	flagText := os.Getenv("WAILS_TEST_RELAUNCH_JOB_FLAGS")
+	if flagText == "" {
+		return
+	}
+	flags, err := strconv.ParseUint(flagText, 10, 32)
+	if err != nil {
+		t.Fatal(err)
+	}
+	job, err := windows.CreateJobObject(nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var info windows.JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+	t.Cleanup(func() {
+		info.BasicLimitInformation.LimitFlags = 0
+		_, _ = windows.SetInformationJobObject(job, windows.JobObjectExtendedLimitInformation, uintptr(unsafe.Pointer(&info)), uint32(unsafe.Sizeof(info)))
+		_ = windows.CloseHandle(job)
+	})
+	info.BasicLimitInformation.LimitFlags = uint32(flags)
+	if _, err := windows.SetInformationJobObject(job, windows.JobObjectExtendedLimitInformation, uintptr(unsafe.Pointer(&info)), uint32(unsafe.Sizeof(info))); err != nil {
+		t.Fatal(err)
+	}
+	if err := windows.AssignProcessToJobObject(job, windows.CurrentProcess()); err != nil {
+		t.Fatal(err)
+	}
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(self, "-test.run=^$")
+	if err := startRelaunchedApp(cmd); err != nil {
+		t.Fatalf("startRelaunchedApp failed inside job (flags=%#x): %v", flags, err)
+	}
+	const createNoWindow = 0x08000000
+	if cmd.SysProcAttr != nil && (cmd.SysProcAttr.HideWindow || cmd.SysProcAttr.CreationFlags&createNoWindow != 0) {
+		t.Fatalf("user app relaunch applied helper-only hide flags: %+v", cmd.SysProcAttr)
+	}
+	if err := cmd.Wait(); err != nil {
+		t.Fatal(err)
+	}
+}

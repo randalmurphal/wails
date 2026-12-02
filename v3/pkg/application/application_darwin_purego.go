@@ -28,10 +28,26 @@ var (
 	// listener or hook registered, mirroring the cgo hasListener table in
 	// pkg/events/events_darwin.go.
 	appEventListeners sync.Map // uint -> struct{}
-	// windowEventForwardingEnabled is set when any window is created without
-	// DisableWindowEventForwarding, matching the cgo backend's flag.
-	windowEventForwardingEnabled atomic.Bool
+	// windowEventForwardingCount tracks live windows created without
+	// DisableWindowEventForwarding, matching the cgo backend's refcount.
+	windowEventForwardingCount atomic.Int32
 )
+
+func registerWindowEventForwarding() {
+	windowEventForwardingCount.Add(1)
+}
+
+func unregisterWindowEventForwarding() {
+	for {
+		cur := windowEventForwardingCount.Load()
+		if cur <= 0 {
+			return
+		}
+		if windowEventForwardingCount.CompareAndSwap(cur, cur-1) {
+			return
+		}
+	}
+}
 
 // hasAppListener reports whether a Go listener or hook is registered for the
 // given application event id. Application events are never forwarded to JS.
@@ -41,10 +57,10 @@ func hasAppListener(eventID uint) bool {
 }
 
 // hasWindowListener reports whether a window event needs to cross into Go's
-// event loop (either because JS forwarding is enabled or a Go listener/hook
-// is registered for eventID).
+// event loop (either because JS forwarding is enabled on at least one live
+// window or a Go listener/hook is registered for eventID).
 func hasWindowListener(eventID uint) bool {
-	if windowEventForwardingEnabled.Load() {
+	if windowEventForwardingCount.Load() > 0 {
 		return true
 	}
 	_, ok := appEventListeners.Load(eventID)
@@ -340,9 +356,17 @@ func installFramelessDragMonitor() {
 	upBlock.Release()
 }
 
-// pushAppEvent constructs and enqueues an application event, mirroring the cgo
+// pushAppEvent constructs and enqueues an application event when a Go listener
+// or hook is registered for id, mirroring cgo's hasListeners gate and
 // processApplicationEvent post-processing (dark-mode annotation on theme change).
 func pushAppEvent(id events.ApplicationEventType, data map[string]any) {
+	pushAppEventTo(id, data, applicationEvents)
+}
+
+func pushAppEventTo(id events.ApplicationEventType, data map[string]any, ch chan<- *ApplicationEvent) {
+	if !hasAppListener(uint(id)) {
+		return
+	}
 	event := newApplicationEvent(id)
 	if data != nil {
 		event.Context().setData(data)
@@ -350,7 +374,7 @@ func pushAppEvent(id events.ApplicationEventType, data map[string]any) {
 	if uint(event.Id) == uint(events.Mac.ApplicationDidChangeTheme) {
 		event.Context().setIsDarkMode(globalApplication.Env.IsDarkMode())
 	}
-	applicationEvents <- event
+	ch <- event
 }
 
 // ---------------------------------------------------------------------------

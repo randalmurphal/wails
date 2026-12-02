@@ -3,9 +3,13 @@ package application
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -51,6 +55,10 @@ const (
 	// it did not write.
 	renderForensicsDumpPrefix = "renderer-hang-"
 	renderForensicsDumpSuffix = ".dmp"
+
+	// renderForensicsPIDCooldown coalesces duplicate minidump requests for the
+	// same renderer PID when multiple windows hang simultaneously.
+	renderForensicsPIDCooldown = 10 * time.Second
 )
 
 // Breadcrumb event names. Stable strings — they are what an operator greps
@@ -217,6 +225,62 @@ func renderDumpFileName(now time.Time, pid uint32) string {
 		now.UTC().Format("20060102T150405.000Z"),
 		pid,
 		renderForensicsDumpSuffix)
+}
+
+// createUniqueRenderDumpFile creates an exclusive minidump file under dir
+// without ever truncating an existing dump. Same-millisecond collisions for
+// the same PID receive a monotonic numeric suffix (-2, -3, ...).
+func createUniqueRenderDumpFile(dir string, now time.Time, pid uint32) (*os.File, string, error) {
+	base := renderDumpFileName(now, pid)
+	stem := strings.TrimSuffix(base, renderForensicsDumpSuffix)
+	for attempt := 1; attempt <= 100; attempt++ {
+		name := base
+		if attempt > 1 {
+			name = fmt.Sprintf("%s-%d%s", stem, attempt, renderForensicsDumpSuffix)
+		}
+		path := filepath.Join(dir, name)
+		file, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+		if err == nil {
+			return file, path, nil
+		}
+		if !errors.Is(err, os.ErrExist) {
+			return nil, path, err
+		}
+	}
+	return nil, filepath.Join(dir, base), fmt.Errorf("could not allocate unique dump filename for pid %d", pid)
+}
+
+// renderForensicsPIDLimiter coalesces duplicate hang-dump requests targeting
+// the same renderer PID within cooldown across concurrent windows.
+type renderForensicsPIDLimiter struct {
+	mu       sync.Mutex
+	cooldown time.Duration
+	lastDump map[uint32]time.Time
+}
+
+func (l *renderForensicsPIDLimiter) claim(pid uint32, now time.Time) bool {
+	if pid == 0 {
+		return false
+	}
+	cooldown := l.cooldown
+	if cooldown <= 0 {
+		cooldown = renderForensicsPIDCooldown
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.lastDump == nil {
+		l.lastDump = make(map[uint32]time.Time)
+	}
+	for existingPID, ts := range l.lastDump {
+		if now.Sub(ts) >= cooldown || now.Before(ts) {
+			delete(l.lastDump, existingPID)
+		}
+	}
+	if prev, ok := l.lastDump[pid]; ok && now.Sub(prev) < cooldown {
+		return false
+	}
+	l.lastDump[pid] = now
+	return true
 }
 
 // isRenderDumpFile reports whether name is one of ours. Retention is only

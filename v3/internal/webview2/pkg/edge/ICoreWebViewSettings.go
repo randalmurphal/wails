@@ -285,39 +285,6 @@ func (i *ICoreWebViewSettings) PutIsBuiltInErrorPageEnabled(enabled bool) error 
 	return nil
 }
 
-func (i *ICoreWebViewSettings) GetUserAgent() (string, error) {
-	// Create *uint16 to hold result
-	var _userAgent *uint16
-	hr, _, _ := i.vtbl.GetUserAgent.Call(
-		uintptr(unsafe.Pointer(i)),
-		uintptr(unsafe.Pointer(&_userAgent)),
-	)
-	if windows.Handle(hr) != windows.S_OK {
-		return "", windows.Errno(hr)
-	} // Get result and cleanup
-	userAgent := windows.UTF16PtrToString(_userAgent)
-	windows.CoTaskMemFree(unsafe.Pointer(_userAgent))
-	return userAgent, nil
-}
-
-func (i *ICoreWebViewSettings) PutUserAgent(userAgent string) error {
-
-	// Convert string 'userAgent' to *uint16
-	_userAgent, err := windows.UTF16PtrFromString(userAgent)
-	if err != nil {
-		return err
-	}
-
-	hr, _, _ := i.vtbl.PutUserAgent.Call(
-		uintptr(unsafe.Pointer(i)),
-		uintptr(unsafe.Pointer(_userAgent)),
-	)
-	if windows.Handle(hr) != windows.S_OK {
-		return windows.Errno(hr)
-	}
-	return nil
-}
-
 func (i *ICoreWebViewSettings) GetAreBrowserAcceleratorKeysEnabled() (bool, error) {
 	// BOOL out-params are 4 bytes; receiving into a 1-byte Go bool lets the
 	// callee write 3 bytes out of bounds on the stack.

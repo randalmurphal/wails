@@ -26,6 +26,17 @@ const (
 	// never picked the navigation up at all.
 	renderRecoveryNavigateDeadline = 5 * time.Second
 
+	// renderRecoveryProbeDelay is how long a recovery re-navigation waits
+	// before dispatching a single liveness probe. If the new document has
+	// committed and is running script while slow subresources delay
+	// NavigationCompleted past renderRecoveryNavigateDeadline, the probe
+	// proves document liveness and avoids rebuilding a healthy controller.
+	renderRecoveryProbeDelay = renderRecoveryNavigateDeadline / 2
+
+	// renderRecoveryProbeScript checks that the renderer main thread executes
+	// script on a real document (not WebView2's built-in chrome-error page).
+	renderRecoveryProbeScript = "location.protocol!=='chrome-error:'?1:0"
+
 	// renderPingInterval is the liveness-ping cadence while the watchdog is
 	// up, and also the rate at which it re-evaluates whether it should be
 	// pinging at all.
@@ -76,13 +87,6 @@ const (
 	// standing up restarts the deadline from scratch, a wedge that begins
 	// during boot is declared at roughly 60s + 20s rather than never.
 	renderFirstNavigationStandDownBudget = 60 * time.Second
-
-	// webviewRebuildRetryDelay is how long a failed controller rebuild waits
-	// before its one retry. Long enough for whatever transient condition
-	// broke the creation (a browser process still dying, a display
-	// transition) to pass, short enough that a user staring at the
-	// "rebuilding" indicator does not conclude the app is gone.
-	webviewRebuildRetryDelay = 2 * time.Second
 
 	// renderNonPongWarnStreak is how many consecutive non-pong ExecuteScript
 	// completions are tolerated quietly. A handful is ordinary (a reload
@@ -182,22 +186,26 @@ type renderRecoveryState struct {
 	// navigate deadline is matched against. active is true for the duration
 	// of an episode: a second hang signal while one is in flight is
 	// informational and must not extend the deadline.
-	episode       uint64
-	active        bool
-	navigateTimer *time.Timer
+	episode            uint64
+	active             bool
+	navigateTimer      *time.Timer
+	recoveryProbeTimer *time.Timer
+
+	// Recovery navigation correlation: when an episode triggers Navigate(url),
+	// awaitingRecoveryNav is true until that navigation commits or the episode
+	// closes. recoveryNavID records the NavigationId started after the episode
+	// requested re-navigation so an earlier cancelled/unrelated navigation
+	// cannot declare recovery complete. recoveryNavFailed records that the
+	// tracked navigation completed with IsSuccess=false.
+	awaitingRecoveryNav bool
+	recoveryNavID       uint64
+	recoveryNavFailed   bool
 
 	// rebuildInFlight spans a controller rebuild: set when rebuildWebView is
-	// entered, cleared by the navigation that commits into the controller it
-	// built. It is both what makes the host paint its "rebuilding" indicator
-	// (the window is otherwise blank for the duration, which is what invited
-	// a user to close it mid-rebuild) and what tells the error policy that a
-	// reported WebView2 error is a failed rebuild rather than a failed boot.
-	//
-	// rebuildRetryUsed caps recovery at one retry: it is set when a failed
-	// rebuild is retried and cleared only by a rebuild that succeeds, so a
-	// controller that cannot be built can never spin.
-	rebuildInFlight  bool
-	rebuildRetryUsed bool
+	// entered, cleared by a successful navigation into the replacement
+	// controller or when recovery gives up / stops. It drives the host's GDI
+	// "rebuilding" indicator while no WebView2 child HWND covers the window.
+	rebuildInFlight bool
 }
 
 // start brings the watchdog up. Reports false if it was already running, in
@@ -231,11 +239,13 @@ func (r *renderRecoveryState) stop() bool {
 	// that invariant broke. Stopping unconditionally means a dead window can
 	// never be rebuilt by a timer regardless.
 	r.stopNavigateTimer()
+	r.stopRecoveryProbeTimer()
 	r.active = false
-	// The window is being destroyed: no rebuild is in flight any more, and no
-	// retry may be scheduled against it.
+	r.awaitingRecoveryNav = false
+	r.recoveryNavID = 0
+	r.recoveryNavFailed = false
+	// The window is being destroyed: no rebuild is in flight any more.
 	r.rebuildInFlight = false
-	r.rebuildRetryUsed = false
 	return true
 }
 
@@ -260,6 +270,13 @@ func (r *renderRecoveryState) stopNavigateTimer() {
 	if r.navigateTimer != nil {
 		r.navigateTimer.Stop()
 		r.navigateTimer = nil
+	}
+}
+
+func (r *renderRecoveryState) stopRecoveryProbeTimer() {
+	if r.recoveryProbeTimer != nil {
+		r.recoveryProbeTimer.Stop()
+		r.recoveryProbeTimer = nil
 	}
 }
 
@@ -294,8 +311,11 @@ type renderStandDownInputs struct {
 	hasHandle bool
 	// controllerReady is w.chromium != nil && w.chromium.IsReady().
 	controllerReady bool
+	// recoveryPending is w.webviewRecoveryPending (a serialized process-failure
+	// or rebuild operation is currently queued or running).
+	recoveryPending bool
 	// visibleWhileSuspended is set only when the state is already suspended
-	// and the window is neither minimised nor hidden — the host-defect case.
+	// and the window is neither minimised nor hidden - the host-defect case.
 	// Diagnostic only: both suspended branches stand down.
 	visibleWhileSuspended bool
 }
@@ -318,7 +338,7 @@ type renderStandDownInputs struct {
 // is state this host sets itself, and Windows cannot flip it underneath us.
 func (r *renderRecoveryState) standDownReasonAt(in renderStandDownInputs, now time.Time) string {
 	switch {
-	case r.active:
+	case r.active || in.recoveryPending:
 		return renderStandDownRecovering
 	case !in.hasHandle:
 		return renderStandDownNoHandle
@@ -551,13 +571,66 @@ func (r *renderRecoveryState) hangDetected(now time.Time) (missed uint64, silent
 	return missed, silent, missed >= renderPingHangMisses && silent >= renderPingHangDeadline
 }
 
+// expectRecoveryNavigation marks that the active recovery episode is about to
+// start a re-navigation whose NavigationId will arrive in NavigationStarting.
+func (r *renderRecoveryState) expectRecoveryNavigation() {
+	r.awaitingRecoveryNav = true
+	r.recoveryNavID = 0
+	r.recoveryNavFailed = false
+}
+
+// navigationStarted tracks the latest NavigationId started during an active
+// recovery re-navigation so earlier or superseded navigations cannot satisfy it.
+func (r *renderRecoveryState) navigationStarted(navID uint64) {
+	if !r.active || !r.awaitingRecoveryNav || navID == 0 {
+		return
+	}
+	r.recoveryNavID = navID
+	r.recoveryNavFailed = false
+}
+
+// acceptNavigationCompleted reports whether a NavigationCompleted event proves
+// the expected navigation succeeded and may close recovery / reset the budget.
+// Failed navigations (IsSuccess=false or unreadable) never satisfy recovery,
+// and while awaiting a recovery re-navigation, completions from an earlier or
+// superseded NavigationId are ignored.
+func (r *renderRecoveryState) acceptNavigationCompleted(isSuccess bool, navErr error, navID uint64, hasNavID bool) bool {
+	if navErr != nil || !isSuccess {
+		if r.active && r.awaitingRecoveryNav && hasNavID && r.recoveryNavID != 0 && navID == r.recoveryNavID {
+			r.recoveryNavFailed = true
+		}
+		return false
+	}
+	if r.active && r.awaitingRecoveryNav && hasNavID {
+		if r.recoveryNavID == 0 || navID != r.recoveryNavID {
+			return false
+		}
+	}
+	return true
+}
+
+// acceptRecoveryProbe reports whether a mid-episode liveness probe is still
+// eligible to confirm a slow-loading live document for episode.
+func (r *renderRecoveryState) acceptRecoveryProbe(episode uint64) bool {
+	return r.running && r.active && r.episode == episode &&
+		r.awaitingRecoveryNav && r.recoveryNavID != 0 && !r.recoveryNavFailed
+}
+
+// recordRecoveryProbeResult reports whether a recovery liveness probe response
+// proved that the replacement document is alive and running script.
+func (r *renderRecoveryState) recordRecoveryProbeResult(episode uint64, errorCode uintptr, result string) bool {
+	if errorCode != 0 || !isRenderPongResult(result) {
+		return false
+	}
+	return r.acceptRecoveryProbe(episode)
+}
+
 // navigationCommitted records that a navigation reached the renderer. That
 // both proves the renderer runs script and invalidates every ping issued
 // against the document being replaced, which nothing will answer now.
 //
-// Reports whether it ended a rebuild: a navigation committing IS the proof
-// that the rebuilt controller works, so it retires both the indicator and the
-// retry budget. The host repaints when that flips.
+// Reports whether it ended a rebuild: a successful navigation committing IS the
+// proof that the rebuilt controller works, so it retires the GDI indicator.
 func (r *renderRecoveryState) navigationCommitted(now time.Time) bool {
 	r.firstNavigationDone = true
 	r.resetPingDeadline(now)
@@ -565,14 +638,12 @@ func (r *renderRecoveryState) navigationCommitted(now time.Time) bool {
 		return false
 	}
 	r.rebuildInFlight = false
-	r.rebuildRetryUsed = false
 	return true
 }
 
 // rebuildStarted records that the host is replacing the controller, and
 // reports whether that is a change (the host paints its indicator on the
-// transition). Deliberately does not touch rebuildRetryUsed: the retry IS a
-// second rebuild, and clearing the budget here would make it a loop.
+// transition).
 func (r *renderRecoveryState) rebuildStarted() bool {
 	if r.rebuildInFlight {
 		return false
@@ -581,13 +652,13 @@ func (r *renderRecoveryState) rebuildStarted() bool {
 	return true
 }
 
-// useRebuildRetry claims the single retry a recovery episode gets, reporting
-// false if it has already been spent.
-func (r *renderRecoveryState) useRebuildRetry() bool {
-	if r.rebuildRetryUsed {
+// rebuildFailed clears rebuildInFlight when controller recovery gives up or
+// aborts on teardown so the GDI "rebuilding" indicator is not left stuck.
+func (r *renderRecoveryState) rebuildFailed() bool {
+	if !r.rebuildInFlight {
 		return false
 	}
-	r.rebuildRetryUsed = true
+	r.rebuildInFlight = false
 	return true
 }
 
@@ -618,79 +689,21 @@ func (r *renderRecoveryState) beginEpisode() (uint64, bool) {
 	return r.episode, true
 }
 
-// endEpisode closes the open episode and cancels its navigate deadline,
-// reporting whether one was open.
+// endEpisode closes the open episode and cancels its navigate deadline and
+// recovery probe timer, reporting whether one was open.
 func (r *renderRecoveryState) endEpisode(now time.Time) bool {
 	if !r.active {
 		return false
 	}
 	r.stopNavigateTimer()
+	r.stopRecoveryProbeTimer()
 	r.active = false
+	r.awaitingRecoveryNav = false
+	r.recoveryNavID = 0
+	r.recoveryNavFailed = false
 	// The renderer this window is about to watch is either freshly navigated
 	// or freshly built; either way the previous episode's outstanding pings
 	// say nothing about it.
 	r.resetPingDeadline(now)
 	return true
-}
-
-// WebView2 error policy.
-//
-// edge.Chromium reports errors it cannot recover from itself and no longer
-// decides what happens next — it used to end every one of them with
-// os.Exit(1), which is how a user closing the window during a controller
-// rebuild (E_ABORT on the pending CreateCoreWebView2Controller) became a
-// silent process kill. The decision needs host state, and lives here.
-
-// webviewErrorInputs are the facts the disposition needs. Gathered by the
-// host at the moment the error is reported, never cached.
-type webviewErrorInputs struct {
-	// shuttingDown is true once the window is on its way out: the host called
-	// edge.Chromium.ShuttingDown, or the HWND is gone. Errors after that are
-	// teardown noise.
-	shuttingDown bool
-	// controllerReady is w.chromium.IsReady() — whether a usable controller
-	// exists right now. False during boot and between a failed creation and
-	// its replacement.
-	controllerReady bool
-	// rebuildInFlight and rebuildRetryUsed mirror renderRecoveryState.
-	rebuildInFlight  bool
-	rebuildRetryUsed bool
-}
-
-// webviewErrorDisposition is what the host should do about a reported error.
-type webviewErrorDisposition int
-
-const (
-	// webviewErrorIgnore: log it and carry on. The window is closing; there
-	// is nothing left to recover and nothing to tell the user about.
-	webviewErrorIgnore webviewErrorDisposition = iota
-	// webviewErrorRetryRebuild: rebuild the controller once more after a
-	// short delay. Only ever chosen when the retry budget is unspent.
-	webviewErrorRetryRebuild
-	// webviewErrorFatalStartup: no controller has ever come up for this
-	// window. The app cannot run without a webview, so this ends the process
-	// — visibly, never silently.
-	webviewErrorFatalStartup
-	// webviewErrorFatalRuntime: a controller was up and the view is now
-	// unusable — a rebuild that failed twice, or a fatal COM error on a live
-	// controller. Also ends the process visibly.
-	webviewErrorFatalRuntime
-)
-
-// classifyWebviewError applies the policy. The order is the argument: a
-// window that is going away outranks everything (a user closing it mid-rebuild
-// is a normal close, not a crash), then a rebuild with budget left is worth
-// one more attempt, and only then does the absence of a controller mean the
-// app never got off the ground.
-func classifyWebviewError(in webviewErrorInputs) webviewErrorDisposition {
-	switch {
-	case in.shuttingDown:
-		return webviewErrorIgnore
-	case in.rebuildInFlight && !in.rebuildRetryUsed:
-		return webviewErrorRetryRebuild
-	case in.rebuildInFlight || in.controllerReady:
-		return webviewErrorFatalRuntime
-	default:
-		return webviewErrorFatalStartup
-	}
 }

@@ -86,9 +86,11 @@ type windowsWebviewWindow struct {
 	renderForensics renderForensicsState
 
 	// Window visibility management - robust fallback for issue #2861
-	showRequested     bool        // Track if show() was called before navigation completed
-	visibilityTimeout *time.Timer // Timeout to show window if navigation is delayed
-	windowShown       bool        // Track if window container has been shown
+	showRequested        bool        // Track if show() was called before navigation completed
+	visibilityTimeout    *time.Timer // Timeout to show window if navigation is delayed
+	visibilityTimeoutGen uint64      // Generation counter guarding queued visibility timeout callbacks
+	windowShown          bool        // Track if window container has been shown
+	windowClosing        bool        // True once WM_CLOSE (unconditional) or WM_DESTROY begins
 	// Track whether content protection has been applied to the native window yet
 	contentProtectionApplied bool
 
@@ -429,10 +431,13 @@ func (w *windowsWebviewWindow) setAlwaysOnTop(alwaysOnTop bool) {
 }
 
 func (w *windowsWebviewWindow) setURL(url string) {
-	// Navigate to the given URL in the webview
+	// Navigate to the given URL in the webview. Navigating a suspended WebView2
+	// implicitly resumes it (WebView2 IDL: ICoreWebView2_3::TrySuspend), so
+	// keep the watchdog's suspended state reconciled.
 	w.webviewNavigationCompleted = false
 	w.lastNavigatedURL = url
 	w.chromium.Navigate(url)
+	w.setWebviewSuspended(false)
 }
 
 func (w *windowsWebviewWindow) setResizable(resizable bool) {
@@ -504,7 +509,6 @@ func (w *windowsWebviewWindow) newChromium() *edge.Chromium {
 	if globalApplication.options.ErrorHandler != nil {
 		chromium.SetErrorCallback(globalApplication.options.ErrorHandler)
 	}
-	chromium.SetErrorPolicy(w.webviewErrorReported)
 	return chromium
 }
 
@@ -627,6 +631,10 @@ func (w *windowsWebviewWindow) run() {
 
 	if !w.setupChromium(false) {
 		globalApplication.error("webview2: window %v has no controller; abandoning its setup", w.parent.id)
+		if w.hwnd != 0 && w32.IsWindow(w.hwnd) {
+			w32.DestroyWindow(w.hwnd)
+			w.hwnd = 0
+		}
 		return
 	}
 
@@ -1446,25 +1454,48 @@ func (w *windowsWebviewWindow) show() {
 	// Show WebView if navigation has completed
 	if w.webviewNavigationCompleted {
 		w.chromium.Show()
+		w.setWebviewSuspended(false)
 		// Cancel timeout since we can show immediately
-		if w.visibilityTimeout != nil {
-			w.visibilityTimeout.Stop()
-			w.visibilityTimeout = nil
-		}
+		w.cancelVisibilityTimeout()
 	} else {
 		// Start timeout to show WebView if navigation is delayed (fallback for efficiency mode)
 		if w.visibilityTimeout == nil {
+			w.visibilityTimeoutGen++
+			gen := w.visibilityTimeoutGen
+			chromium := w.chromium
 			w.visibilityTimeout = time.AfterFunc(3*time.Second, func() {
 				// Dispatch back to the Win32/COM UI thread before touching WebView2 or window state.
 				InvokeAsync(func() {
+					if w.visibilityTimeoutGen != gen {
+						return
+					}
 					w.visibilityTimeout = nil
-					if !w.parent.isDestroyed() && w.windowShown && !w.webviewNavigationCompleted && w.chromium != nil {
+					if !w.isWindowTearingDown() && w.windowShown && !w.webviewNavigationCompleted && w.chromium != nil && w.chromium == chromium {
 						w.chromium.Show()
+						w.setWebviewSuspended(false)
 					}
 				})
 			})
 		}
 	}
+}
+
+func (w *windowsWebviewWindow) cancelVisibilityTimeout() {
+	w.visibilityTimeoutGen++
+	if w.visibilityTimeout != nil {
+		w.visibilityTimeout.Stop()
+		w.visibilityTimeout = nil
+	}
+}
+
+// isWindowTearingDown reports whether the native window is closing or destroyed.
+// It deliberately does not consult w.chromium.IsShuttingDown(), which is also
+// set when a failed controller creation cleans itself up via Close().
+func (w *windowsWebviewWindow) isWindowTearingDown() bool {
+	if w.windowClosing || (w.parent != nil && w.parent.isDestroyed()) {
+		return true
+	}
+	return w.hwnd == 0 || !w32.IsWindow(w.hwnd)
 }
 
 func (w *windowsWebviewWindow) hide() {
@@ -1484,10 +1515,7 @@ func (w *windowsWebviewWindow) hide() {
 	}
 
 	// Cancel any pending visibility timeout
-	if w.visibilityTimeout != nil {
-		w.visibilityTimeout.Stop()
-		w.visibilityTimeout = nil
-	}
+	w.cancelVisibilityTimeout()
 }
 
 // Get the screen for the current window
@@ -1827,12 +1855,16 @@ func (w *windowsWebviewWindow) WndProc(msg uint32, wparam, lparam uintptr) uintp
 		}()
 
 		// Now do the actual close
+		w.windowClosing = true
+		w.cancelVisibilityTimeout()
 		w.stopRenderWatchdog()
 		w.requestCancellation.close()
 		w.chromium.ShuttingDown()
 		return w32.DefWindowProc(w.hwnd, w32.WM_CLOSE, 0, 0)
 	case w32.WM_DESTROY:
 		// Stop the watchdog on every teardown path (Close, Destroy, or OS destroy).
+		w.windowClosing = true
+		w.cancelVisibilityTimeout()
 		w.stopRenderWatchdog()
 	case w32.WM_SETCURSOR:
 		if w.compositionCursor != 0 && w32.LOWORD(uint32(lparam)) == w32.HTCLIENT {
@@ -1976,6 +2008,7 @@ func (w *windowsWebviewWindow) WndProc(msg uint32, wparam, lparam uintptr) uintp
 				if (w.windowShown || w.showRequested) && w.webviewNavigationCompleted &&
 					w.chromium != nil && w.chromium.GetController() != nil {
 					_ = w.chromium.Show()
+					w.setWebviewSuspended(false)
 				}
 				w.parent.emit(events.Windows.WindowUnMinimise)
 			}
@@ -2007,6 +2040,7 @@ func (w *windowsWebviewWindow) WndProc(msg uint32, wparam, lparam uintptr) uintp
 				if (w.windowShown || w.showRequested) && w.webviewNavigationCompleted &&
 					w.chromium != nil && w.chromium.GetController() != nil {
 					_ = w.chromium.Show()
+					w.setWebviewSuspended(false)
 				}
 				w.parent.emit(events.Windows.WindowUnMinimise)
 			}
@@ -2498,17 +2532,50 @@ func (w *windowsWebviewWindow) processMessage(message string, sender *edge.ICore
 	}
 }
 
+// windowsAssetResourceFilters returns the WebView2 WebResourceRequested URI
+// filters for the current asset mode. Production asset mode scopes interception
+// strictly to http://wails.localhost (with or without an explicit port) so
+// unrelated loopback or external origins bypass synchronous UI-thread IPC.
+func windowsAssetResourceFilters(hasAssets bool) []string {
+	if !hasAssets {
+		return []string{"*"}
+	}
+	return []string{
+		"http://wails.localhost/*",
+		"http://wails.localhost:*/*",
+	}
+}
+
+// isWailsAssetRequestURI reports whether rawURI targets the embedded Wails
+// asset host (exact hostname "wails.localhost" over http, with or without port).
+func isWailsAssetRequestURI(rawURI string) bool {
+	reqUri, err := url.ParseRequestURI(rawURI)
+	if err != nil {
+		return false
+	}
+	return reqUri.Scheme == "http" && strings.EqualFold(reqUri.Hostname(), "wails.localhost")
+}
+
 func (w *windowsWebviewWindow) processRequest(
 	req *edge.ICoreWebView2WebResourceRequest,
 	args *edge.ICoreWebView2WebResourceRequestedEventArgs,
 ) {
+	hasAssets := globalApplication.assets != nil
+	var uri string
+	if hasAssets {
+		uri, _ = req.GetUri()
+		if !isWailsAssetRequestURI(uri) {
+			// Let WebView2 handle non-Wails origins without mutating headers.
+			return
+		}
+	}
 
-	// Append the Wails user-agent identifier if setupChromium could not set it
-	// via ICoreWebView2Settings2, and attach the window ID header for asset/dev
-	// requests. Never kill the process if COM rejects a header mutation.
+	// Attach the Wails user-agent identifier and window ID header for Wails
+	// asset/dev-server requests. Never kill the process if COM rejects a header
+	// mutation, and never overwrite User-Agent if reading the original failed.
 	if reqHeaders, err := req.GetHeaders(); err == nil {
-		useragent, _ := reqHeaders.GetHeader(assetserver.HeaderUserAgent)
-		if !strings.Contains(useragent, assetserver.WailsUserAgentValue) {
+		if useragent, uaErr := reqHeaders.GetHeader(assetserver.HeaderUserAgent); uaErr == nil &&
+			!strings.Contains(useragent, assetserver.WailsUserAgentValue) {
 			useragent = strings.TrimSpace(strings.Join([]string{useragent, assetserver.WailsUserAgentValue}, " "))
 			if err = reqHeaders.SetHeader(assetserver.HeaderUserAgent, useragent); err != nil {
 				globalApplication.error("error setting UserAgent header: %w", err)
@@ -2523,24 +2590,8 @@ func (w *windowsWebviewWindow) processRequest(
 		reqHeaders.Release()
 	}
 
-	if globalApplication.assets == nil {
-		// We are using the devServer let the WebView2 handle the request with its default handler
-		return
-	}
-
-	//Get the request
-	uri, _ := req.GetUri()
-	reqUri, err := url.ParseRequestURI(uri)
-	if err != nil {
-		globalApplication.error("unable to parse request uri: uri='%s' error='%w'", uri, err)
-		return
-	}
-
-	if reqUri.Scheme != "http" {
-		// Let the WebView2 handle the request with its default handler
-		return
-	} else if !strings.HasPrefix(reqUri.Host, "wails.localhost") {
-		// Let the WebView2 handle the request with its default handler
+	if !hasAssets {
+		// We are using the devServer; let WebView2 handle the request with its default handler.
 		return
 	}
 
@@ -2565,26 +2616,28 @@ func (w *windowsWebviewWindow) processRequest(
 	}
 }
 
-// setupChromiumConfigError reports a WebView2 configuration failure from
-// inside setupChromium. Initial startup keeps the existing fatal behaviour —
-// a controller that cannot be configured cannot serve the window at all.
-// During post-recovery reconfiguration (recovering) it instead returns to
-// rebuildWebView so the partially configured replacement controller can be
-// discarded and retried within the existing attempt budget, rather than a
-// single failed settings COM call taking down the whole host (#6167).
+// setupChromiumConfigError reports a WebView2 startup or configuration failure
+// from inside setupChromium. During recovery it returns false so
+// rebuildWebViewWithReason can retry within maxWebviewRecoveryAttempts. On
+// initial startup, errors caused by the window closing mid-initialization are
+// ignored; genuine startup failures invoke globalApplication.handleFatalError.
 func (w *windowsWebviewWindow) setupChromiumConfigError(recovering bool, err error) bool {
-	if !recovering {
-		globalApplication.handleFatalError(err)
+	if recovering {
+		globalApplication.error("webview2: controller recovery configuration failed: %v", err)
 		return false
 	}
-	globalApplication.error("webview2: controller recovery configuration failed: %v", err)
+	if w.windowClosing || (w.parent != nil && w.parent.isDestroyed()) || (w.hwnd != 0 && !w32.IsWindow(w.hwnd)) {
+		globalApplication.info("webview2: startup error during window teardown, ignored: %v", err)
+		return false
+	}
+	globalApplication.handleFatalError(err)
 	return false
 }
 
 func (w *windowsWebviewWindow) setupChromium(recovering bool) (ready bool) {
 	chromium := w.chromium
 	defer func() {
-		if recovering && !ready {
+		if !ready && chromium != nil {
 			chromium.Close()
 		}
 	}()
@@ -2596,8 +2649,7 @@ func (w *windowsWebviewWindow) setupChromium(recovering bool) (ready bool) {
 		globalApplication.options.Windows.WebviewBrowserPath,
 	)
 	if err != nil {
-		globalApplication.error("error getting WebView2 version: %w", err)
-		return false
+		return w.setupChromiumConfigError(recovering, fmt.Errorf("error getting WebView2 version: %w", err))
 	}
 	globalApplication.capabilities = capabilities.NewCapabilities(webview2version)
 
@@ -2665,13 +2717,8 @@ func (w *windowsWebviewWindow) setupChromium(recovering bool) (ready bool) {
 		}
 	}
 
-	if recovering {
-		if err := chromium.EmbedWithError(w.hwnd); err != nil {
-			globalApplication.error("webview2: controller recovery failed: %v", err)
-			return false
-		}
-	} else if !chromium.Embed(w.hwnd) {
-		return false
+	if err := chromium.EmbedWithError(w.hwnd); err != nil {
+		return w.setupChromiumConfigError(recovering, err)
 	}
 
 	// Configure who owns the WebView2 rasterization scale on a monitor-DPI
@@ -2814,24 +2861,10 @@ func (w *windowsWebviewWindow) setupChromium(recovering bool) (ready bool) {
 	if err != nil {
 		return w.setupChromiumConfigError(recovering, err)
 	}
-	err = settings.PutAreBrowserAcceleratorKeysEnabled(false)
-	if err != nil {
-		return w.setupChromiumConfigError(recovering, err)
-	}
-	err = settings.PutIsSwipeNavigationEnabled(false)
-	if err != nil {
-		return w.setupChromiumConfigError(recovering, err)
-	}
-
-	// Append the Wails User-Agent token once on the WebView settings instead of
-	// intercepting every third-party or localhost HTTP request on the UI thread.
-	if settings2 := settings.GetICoreWebView2Settings2(); settings2 != nil {
-		defer settings2.Release()
-		if ua, uaErr := settings2.GetUserAgent(); uaErr == nil && !strings.Contains(ua, assetserver.WailsUserAgentValue) {
-			nextUA := strings.TrimSpace(strings.Join([]string{ua, assetserver.WailsUserAgentValue}, " "))
-			if putErr := settings2.PutUserAgent(nextUA); putErr != nil {
-				globalApplication.warning("webview2: failed to set User-Agent: %v", putErr)
-			}
+	if settings3 := settings.GetICoreWebView2Settings3(); settings3 != nil {
+		defer settings3.Release()
+		if err = settings3.PutAreBrowserAcceleratorKeysEnabled(false); err != nil {
+			return w.setupChromiumConfigError(recovering, err)
 		}
 	}
 
@@ -2860,17 +2893,15 @@ func (w *windowsWebviewWindow) setupChromium(recovering bool) (ready bool) {
 	if !hasPermissionPolicy {
 		chromium.SetGlobalPermission(edge.CoreWebView2PermissionStateAllow)
 	}
-	// Scope WebResourceRequested interception to http://wails.localhost* when
-	// serving embedded assets so unrelated origins (e.g., loopback API servers)
-	// do not synchronously bounce through the Win32 UI thread on every fetch.
+	// Scope WebResourceRequested interception strictly to http://wails.localhost
+	// (default and explicit-port forms) when serving embedded assets so unrelated
+	// origins (e.g. loopback API servers) never bounce through the Win32 UI thread.
 	// Keep "*" only when assets == nil (dev server mode) so dev-server requests
 	// still receive the x-wails-window-id header.
-	resourceFilter := "*"
-	if globalApplication.assets != nil {
-		resourceFilter = "http://wails.localhost*"
-	}
-	if err := chromium.AddWebResourceRequestedFilterWithError(resourceFilter, edge.COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL); err != nil {
-		return w.setupChromiumConfigError(recovering, err)
+	for _, filter := range windowsAssetResourceFilters(globalApplication.assets != nil) {
+		if err := chromium.AddWebResourceRequestedFilterWithError(filter, edge.COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL); err != nil {
+			return w.setupChromiumConfigError(recovering, err)
+		}
 	}
 
 	w.startRequestCancellation(w.navigateInitialPage)
@@ -2930,27 +2961,49 @@ func (w *windowsWebviewWindow) flash(enabled bool) {
 	w32.FlashWindow(w.hwnd, enabled)
 }
 
-func (w *windowsWebviewWindow) navigationStarting(_ *edge.ICoreWebView2) {
+func (w *windowsWebviewWindow) navigationStarting(
+	sender *edge.ICoreWebView2,
+	args *edge.ICoreWebView2NavigationStartingEventArgs,
+) {
+	if sender != nil && w.chromium != nil && w.chromium.WebView() != nil && sender != w.chromium.WebView() {
+		return
+	}
 	w.setNonClientHitTestRegions(nil)
+	if args != nil {
+		if navID, err := args.GetNavigationId(); err == nil && navID != 0 {
+			w.renderRecovery.navigationStarted(navID)
+		}
+	}
 }
 
 func (w *windowsWebviewWindow) navigationCompleted(
 	sender *edge.ICoreWebView2,
 	args *edge.ICoreWebView2NavigationCompletedEventArgs,
 ) {
-	w.renderNavigationCommitted()
+	if sender != nil && w.chromium != nil && w.chromium.WebView() != nil && sender != w.chromium.WebView() {
+		return
+	}
 
-	// Only a *successful* load means recovery worked. A dead render process
-	// leaves WebView2 on an error page, and that error page fires this callback
-	// too — resetting on it would hand a crash-looping renderer a fresh budget
-	// on every cycle and the attempt bound would never trip, which is the
-	// runaway it exists to stop. Treat an unreadable IsSuccess as unsuccessful
-	// for the same reason.
+	// Only a *successful* load of the expected navigation means recovery worked.
+	// A dead render process leaves WebView2 on an error page (IsSuccess=false),
+	// and an earlier cancelled or unrelated navigation can also fire this
+	// callback. Check success and navigation identity before closing the
+	// recovery episode, clearing the rebuilding indicator, or replenishing the
+	// retry budget.
 	isSuccess, navigationErr := args.GetIsSuccess()
 	if navigationErr != nil {
 		globalApplication.error("webview2: reading navigation success: %v", navigationErr)
 	}
-	if shouldResetWebviewRecoveryBudget(isSuccess, navigationErr) {
+	var navID uint64
+	var hasNavID bool
+	if args != nil {
+		if id, err := args.GetNavigationId(); err == nil && id != 0 {
+			navID = id
+			hasNavID = true
+		}
+	}
+	if w.renderRecovery.acceptNavigationCompleted(isSuccess, navigationErr, navID, hasNavID) {
+		w.renderNavigationCommitted()
 		w.resetWebviewRecoveryBudget()
 	}
 
@@ -2975,10 +3028,7 @@ func (w *windowsWebviewWindow) navigationCompleted(
 	w.webviewNavigationCompleted = true
 
 	// Cancel any pending visibility timeout since navigation completed
-	if w.visibilityTimeout != nil {
-		w.visibilityTimeout.Stop()
-		w.visibilityTimeout = nil
-	}
+	w.cancelVisibilityTimeout()
 
 	wasFocused := w.isFocused()
 	// Hack to make it visible: https://github.com/MicrosoftEdge/WebView2Feedback/issues/1077#issuecomment-825375026
@@ -3078,15 +3128,12 @@ func (w *windowsWebviewWindow) processMessageWithAdditionalObjects(
 	message string,
 	sender *edge.ICoreWebView2,
 	args *edge.ICoreWebView2WebMessageReceivedEventArgs,
+	objs *edge.ICoreWebView2ObjectCollectionView,
 ) {
 	if strings.HasPrefix(message, "file:drop:") {
-		objs, err := args.GetAdditionalObjects()
-		if err != nil {
-			globalApplication.handleError(err)
+		if objs == nil {
 			return
 		}
-
-		defer objs.Release()
 
 		count, err := objs.GetCount()
 		if err != nil {
@@ -3096,18 +3143,23 @@ func (w *windowsWebviewWindow) processMessageWithAdditionalObjects(
 
 		var filenames []string
 		for i := uint32(0); i < count; i++ {
-			_file, err := objs.GetValueAtIndex(i)
+			unk, err := objs.GetValueAtIndex(i)
 			if err != nil {
 				globalApplication.error("cannot get value at %d: %w", i, err)
 				return
 			}
-
-			file := (*edge.ICoreWebView2File)(unsafe.Pointer(_file))
-
-			// TODO: Fix this
-			defer file.Release()
+			// WebView2 IDL expressly allows null collection elements.
+			if unk == nil {
+				continue
+			}
+			file := unk.GetICoreWebView2File()
+			unk.Release()
+			if file == nil {
+				continue
+			}
 
 			filepath, err := file.GetPath()
+			file.Release()
 			if err != nil {
 				globalApplication.error("cannot get path for object at %d: %w", i, err)
 				return
@@ -3324,8 +3376,13 @@ func (w *windowsWebviewWindow) resumeWebview() {
 	if err := w.chromium.Resume(); err != nil {
 		globalApplication.error("resumeWebview: Resume: %s", err)
 	}
-	if err := w.chromium.Show(); err != nil {
-		globalApplication.error("resumeWebview: show webview: %s", err)
+	// Only re-show the WebView2 controller when the host window is logically
+	// shown and not minimised; calling Show() on a logically hidden window
+	// resurrects an invisible DirectComposition input surface.
+	if (w.windowShown || w.showRequested) && !w.isMinimised() {
+		if err := w.chromium.Show(); err != nil {
+			globalApplication.error("resumeWebview: show webview: %s", err)
+		}
 	}
 	w.setWebviewSuspended(false)
 }
@@ -3476,8 +3533,11 @@ func shouldResetWebviewRecoveryBudget(isSuccess bool, err error) bool {
 // (0x8007139F), the window renders blank, and only an app restart recovers.
 // Work is deferred out of the callback via InvokeAsync, per WebView2 guidance
 // about not calling controller methods reentrantly from an event handler.
-func (w *windowsWebviewWindow) processFailed(_ *edge.ICoreWebView2, args *edge.ICoreWebView2ProcessFailedEventArgs) {
-	if w.webviewRecoveryPending || w.parent.isDestroyed() || w.hwnd == 0 {
+func (w *windowsWebviewWindow) processFailed(sender *edge.ICoreWebView2, args *edge.ICoreWebView2ProcessFailedEventArgs) {
+	if w.webviewRecoveryPending || w.isWindowTearingDown() {
+		return
+	}
+	if sender != nil && w.chromium != nil && w.chromium.WebView() != nil && sender != w.chromium.WebView() {
 		return
 	}
 	kind, err := args.GetProcessFailedKind()
@@ -3492,13 +3552,19 @@ func (w *windowsWebviewWindow) processFailed(_ *edge.ICoreWebView2, args *edge.I
 		return
 	}
 
+	origin := w.chromium
+
 	// RENDER_PROCESS_UNRESPONSIVE is handed to the render watchdog episode,
-	// which captures forensics, re-navigates, and escalates to a controller
-	// rebuild if re-navigation does not commit within its deadline.
+	// which charges the shared recovery budget, captures forensics,
+	// re-navigates, and escalates to a controller rebuild if re-navigation does
+	// not recover within its deadline.
 	if kind == edge.COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_UNRESPONSIVE {
+		if w.renderRecovery.active {
+			return
+		}
 		globalApplication.error("webview2: process failed: kind=%s%s", kind, processFailureDetails(args))
 		go InvokeAsync(func() {
-			w.beginRenderRecovery("WebView2 reported the render process unresponsive")
+			w.beginRenderRecovery(origin, "WebView2 reported the render process unresponsive")
 		})
 		return
 	}
@@ -3509,6 +3575,9 @@ func (w *windowsWebviewWindow) processFailed(_ *edge.ICoreWebView2, args *edge.I
 	switch action {
 	case webviewRecoveryRebuild:
 		restore = func() {
+			if origin != nil && w.chromium != origin {
+				return
+			}
 			w.rebuildWebViewWithReason("browser process exited")
 		}
 	case webviewRecoveryRenavigate:
@@ -3517,7 +3586,7 @@ func (w *windowsWebviewWindow) processFailed(_ *edge.ICoreWebView2, args *edge.I
 			return
 		}
 		restore = func() {
-			if w.parent.isDestroyed() || w.hwnd == 0 {
+			if w.isWindowTearingDown() || (origin != nil && w.chromium != origin) {
 				return
 			}
 			if w.lastNavigatedURL != "" {
@@ -3525,6 +3594,7 @@ func (w *windowsWebviewWindow) processFailed(_ *edge.ICoreWebView2, args *edge.I
 			} else {
 				w.webviewNavigationCompleted = false
 				w.chromium.NavigateToString(w.parent.options.HTML)
+				w.setWebviewSuspended(false)
 			}
 		}
 	}
@@ -3576,11 +3646,20 @@ func (w *windowsWebviewWindow) rebuildWebView() {
 }
 
 func (w *windowsWebviewWindow) rebuildWebViewWithReason(reason string) {
+	// Keep webviewRecoveryPending held for the entire duration of the rebuild
+	// (including setupChromium's nested Win32 message pump) so queued
+	// processFailed notifications or watchdog ticks cannot start an overlapping
+	// recovery against the replacement controller.
+	if !w.webviewRecoveryPending {
+		w.webviewRecoveryPending = true
+		defer func() { w.webviewRecoveryPending = false }()
+	}
 	for {
 		// A window destroyed between the failure and this callback has no HWND to
 		// embed into - shutting the app down kills the WebView2 processes, so a
 		// process failure racing teardown is expected rather than exceptional.
-		if w.parent.isDestroyed() || w.hwnd == 0 {
+		if w.isWindowTearingDown() {
+			w.renderRecovery.rebuildFailed()
 			return
 		}
 		globalApplication.info("webview2: rebuilding controller", "window", w.parent.id, "reason", reason)
@@ -3602,7 +3681,14 @@ func (w *windowsWebviewWindow) rebuildWebViewWithReason(reason string) {
 		if w.setupChromium(true) {
 			return
 		}
+		if w.isWindowTearingDown() {
+			w.renderRecovery.rebuildFailed()
+			return
+		}
 		if !w.beginWebviewRecovery() {
+			if w.renderRecovery.rebuildFailed() {
+				w.repaintRenderRecoveryIndicator()
+			}
 			globalApplication.error(
 				"webview2: %d consecutive recovery attempts have not restored the webview; giving up, the window will stay blank until the application restarts",
 				maxWebviewRecoveryAttempts,

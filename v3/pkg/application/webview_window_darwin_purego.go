@@ -193,6 +193,9 @@ func registerWindowDelegateClass() id {
 				processWindowEvent(wid, willCloseID)
 
 				if impl := windowImplForID(wid); impl != nil {
+					if impl.forwardingRegistered.CompareAndSwap(true, false) {
+						unregisterWindowEventForwarding()
+					}
 					if wv := impl.webview(); !wv.isNil() {
 						wv.send("configuration").send("userContentController").
 							send("removeScriptMessageHandlerForName:", nsString("external"))
@@ -276,6 +279,9 @@ func registerWindowDelegateClass() id {
 				// space and flips Y for the web coordinate system.
 				var x, y int
 				if impl := windowImplForID(wid); impl != nil {
+					if impl.forwardingRegistered.CompareAndSwap(true, false) {
+						unregisterWindowEventForwarding()
+					}
 					if wv := impl.webview(); !wv.isNil() {
 						pt := get[NSPoint](s, "draggingLocation")
 						inView := get[NSPoint](wv, "convertPoint:fromView:", pt, objc.ID(0))
@@ -449,8 +455,8 @@ func newWindowImpl(parent *WebviewWindow) *macosWebviewWindow {
 }
 
 func (w *macosWebviewWindow) run() {
-	if !w.parent.options.DisableWindowEventForwarding {
-		windowEventForwardingEnabled.Store(true)
+	if !w.parent.options.DisableWindowEventForwarding && w.forwardingRegistered.CompareAndSwap(false, true) {
+		registerWindowEventForwarding()
 	}
 	w.parent.eventListenersLock.RLock()
 	for eventId := range w.parent.eventListeners {
@@ -718,7 +724,7 @@ func (w *macosWebviewWindow) createWindow(options WebviewWindowOptions) {
 	webView.send("release")
 
 	if options.EnableFileDrop {
-		w.installFileDropView(view, width, height)
+		w.installFileDropView(view, contentW, contentH)
 	}
 	if isNotch {
 		configureNotchWebView(win, webView, w.parent.notchWindow)
@@ -889,10 +895,10 @@ func registerDragViewClass() id {
 	return dragViewClass
 }
 
-func (w *macosWebviewWindow) installFileDropView(contentView id, width, height int) {
+func (w *macosWebviewWindow) installFileDropView(contentView id, contentW, contentH CGFloat) {
 	const autoWidth, autoHeight = 1 << 1, 1 << 4
 	dragView := registerDragViewClass().send("alloc").
-		send("initWithFrame:", rect(0, 0, CGFloat(width-1), CGFloat(height-1)))
+		send("initWithFrame:", rect(0, 0, contentW, contentH))
 	dragView.send("setAutoresizingMask:", uint(autoWidth|autoHeight))
 	dragView.send("registerForDraggedTypes:",
 		class("NSArray").send("arrayWithObject:", nsString(nsFilenamesPboardType)))
@@ -1036,6 +1042,9 @@ func (w *macosWebviewWindow) close() {
 }
 
 func (w *macosWebviewWindow) destroy() {
+	if w.forwardingRegistered.CompareAndSwap(true, false) {
+		unregisterWindowEventForwarding()
+	}
 	// Mirror cgo: mark destroyed BEFORE the NSWindow deallocs
 	// (releasedWhenClosed defaults to YES) so the public API guards reject
 	// any further calls instead of messaging freed memory. The per-window

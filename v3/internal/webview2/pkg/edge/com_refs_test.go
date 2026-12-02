@@ -36,9 +36,11 @@ func abandonWithHostCallbacks() (comAddr, weak.Pointer[hostWindow]) {
 	w := &hostWindow{}
 	e := NewChromium()
 	e.MessageCallback = func(string, *ICoreWebView2, *ICoreWebView2WebMessageReceivedEventArgs) { w.events++ }
-	e.MessageWithAdditionalObjectsCallback = e.MessageCallback
+	e.MessageWithAdditionalObjectsCallback = func(string, *ICoreWebView2, *ICoreWebView2WebMessageReceivedEventArgs, *ICoreWebView2ObjectCollectionView) {
+		w.events++
+	}
 	e.WebResourceRequestedCallback = func(*ICoreWebView2WebResourceRequest, *ICoreWebView2WebResourceRequestedEventArgs) { w.events++ }
-	e.NavigationStartingCallback = func(*ICoreWebView2) { w.events++ }
+	e.NavigationStartingCallback = func(*ICoreWebView2, *ICoreWebView2NavigationStartingEventArgs) { w.events++ }
 	e.NavigationCompletedCallback = func(*ICoreWebView2, *ICoreWebView2NavigationCompletedEventArgs) { w.events++ }
 	e.ProcessFailedCallback = func(*ICoreWebView2, *ICoreWebView2ProcessFailedEventArgs) { w.events++ }
 	e.ContainsFullScreenElementChangedCallback = func(*ICoreWebView2, *ICoreWebView2ContainsFullScreenElementChangedEventArgs) { w.events++ }

@@ -37,7 +37,8 @@ struct PanelPreferences {
 };
 
 extern void registerListener(unsigned int event);
-extern void setWindowEventForwardingEnabled(bool enabled);
+extern void incrementWindowEventForwardingCount(void);
+extern void decrementWindowEventForwardingCount(void);
 
 static NSWindow* nativeWindow(void* window) {
 	return (NSWindow*)window;
@@ -1256,6 +1257,8 @@ func (w *macosWebviewWindow) setFrameless(frameless bool) {
 	if usesNativeMacFramelessFrame(w.parent.options.Mac) {
 		w.applyWindowButtonStates()
 	}
+	// Recompute opacity because Frameless participates in macWindowShouldBeOpaque.
+	C.windowSetOpaque(w.nsWindow, C.bool(macWindowShouldBeOpaque(w.parent.options, w.parent.notchWindow != nil)))
 }
 
 func (w *macosWebviewWindow) setHasShadow(hasShadow bool) {
@@ -1627,8 +1630,8 @@ func (w *macosWebviewWindow) getPanelPreferences() C.struct_PanelPreferences {
 }
 
 func (w *macosWebviewWindow) run() {
-	if !w.parent.options.DisableWindowEventForwarding {
-		C.setWindowEventForwardingEnabled(C.bool(true))
+	if !w.parent.options.DisableWindowEventForwarding && w.forwardingRegistered.CompareAndSwap(false, true) {
+		C.incrementWindowEventForwardingCount()
 	}
 	w.parent.eventListenersLock.RLock()
 	for eventId := range w.parent.eventListeners {
@@ -1911,6 +1914,9 @@ func (w *macosWebviewWindow) setPhysicalBounds(physicalBounds Rect) {
 }
 
 func (w *macosWebviewWindow) destroy() {
+	if w.forwardingRegistered.CompareAndSwap(true, false) {
+		C.decrementWindowEventForwardingCount()
+	}
 	if w.nsWindow == nil {
 		return
 	}

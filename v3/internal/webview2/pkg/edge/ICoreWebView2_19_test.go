@@ -23,6 +23,12 @@ const (
 	_ = uint(COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL(webview2.COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL) - COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL)
 	_ = uint(COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW - COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL(webview2.COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW))
 	_ = uint(COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL(webview2.COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW) - COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW)
+	_ = uint(unsafe.Offsetof(iCoreWebView2WebMessageReceivedEventArgs2Vtbl{}.GetAdditionalObjects) - unsafe.Offsetof(webview2.ICoreWebView2WebMessageReceivedEventArgs2Vtbl{}.GetAdditionalObjects))
+	_ = uint(unsafe.Offsetof(webview2.ICoreWebView2WebMessageReceivedEventArgs2Vtbl{}.GetAdditionalObjects) - unsafe.Offsetof(iCoreWebView2WebMessageReceivedEventArgs2Vtbl{}.GetAdditionalObjects))
+	_ = uint(unsafe.Offsetof(_ICoreWebView2NavigationStartingEventArgsVtbl{}.GetNavigationId) - unsafe.Offsetof(webview2.ICoreWebView2NavigationStartingEventArgsVtbl{}.GetNavigationId))
+	_ = uint(unsafe.Offsetof(webview2.ICoreWebView2NavigationStartingEventArgsVtbl{}.GetNavigationId) - unsafe.Offsetof(_ICoreWebView2NavigationStartingEventArgsVtbl{}.GetNavigationId))
+	_ = uint(unsafe.Offsetof(_ICoreWebView2NavigationCompletedEventArgsVtbl{}.GetNavigationId) - unsafe.Offsetof(webview2.ICoreWebView2NavigationCompletedEventArgsVtbl{}.GetNavigationId))
+	_ = uint(unsafe.Offsetof(webview2.ICoreWebView2NavigationCompletedEventArgsVtbl{}.GetNavigationId) - unsafe.Offsetof(_ICoreWebView2NavigationCompletedEventArgsVtbl{}.GetNavigationId))
 )
 
 func TestMemoryUsageTargetLevelGuardsUnreadyChromium(t *testing.T) {

@@ -2,7 +2,9 @@ package application
 
 import (
 	"encoding/json"
+	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -383,6 +385,66 @@ func TestRenderForensicsLine(t *testing.T) {
 	for _, key := range []string{"pid", "path", "result", "bytes", "outcome", "durationMs", "error"} {
 		if _, ok := decoded[key]; ok {
 			t.Fatalf("hang breadcrumb carries %q, which belongs to another event: %s", key, line)
+		}
+	}
+}
+
+func TestRenderForensicsPIDLimiterCoalescesConcurrentWindows(t *testing.T) {
+	limiter := renderForensicsPIDLimiter{cooldown: 10 * time.Second}
+	t0 := time.Date(2026, 8, 18, 12, 0, 0, 0, time.UTC)
+
+	if limiter.claim(0, t0) {
+		t.Fatal("pid 0 was claimed")
+	}
+	if !limiter.claim(4242, t0) {
+		t.Fatal("first claim for pid 4242 was refused")
+	}
+	if limiter.claim(4242, t0.Add(5*time.Second)) {
+		t.Fatal("duplicate claim within cooldown was allowed")
+	}
+	if !limiter.claim(9999, t0.Add(5*time.Second)) {
+		t.Fatal("distinct pid 9999 was refused during pid 4242 cooldown")
+	}
+	if !limiter.claim(4242, t0.Add(10*time.Second)) {
+		t.Fatal("claim after cooldown expired was refused")
+	}
+}
+
+func TestCreateUniqueRenderDumpFileNeverTruncatesOnCollision(t *testing.T) {
+	dir := t.TempDir()
+	stamp := time.Date(2026, 8, 18, 17, 4, 5, 123000000, time.UTC)
+
+	const workers = 6
+	paths := make([]string, workers)
+	errs := make([]error, workers)
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			f, path, err := createUniqueRenderDumpFile(dir, stamp, 4242)
+			if err != nil {
+				errs[idx] = err
+				return
+			}
+			_, _ = f.Write([]byte("dump"))
+			errs[idx] = f.Close()
+			paths[idx] = path
+		}(i)
+	}
+	wg.Wait()
+
+	seen := make(map[string]bool, workers)
+	for i, err := range errs {
+		if err != nil {
+			t.Fatalf("worker %d failed: %v", i, err)
+		}
+		if seen[paths[i]] {
+			t.Fatalf("duplicate path allocated: %s", paths[i])
+		}
+		seen[paths[i]] = true
+		if !isRenderDumpFile(filepath.Base(paths[i])) {
+			t.Fatalf("allocated name %q is not recognized by retention", filepath.Base(paths[i]))
 		}
 	}
 }

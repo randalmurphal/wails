@@ -853,11 +853,8 @@ func TestRenderWatchStateControllerReplaceClearsSuspend(t *testing.T) {
 	}
 }
 
-// --- Rebuild lifecycle and the WebView2 error policy ------------------------
+// --- Rebuild lifecycle and recovery navigation correlation -----------------
 
-// TestRebuildLifecycleFlagsTrackTheRebuild: the indicator flag spans the
-// rebuild and the retry budget survives it — the retry IS a second rebuild,
-// so a rebuildStarted that cleared the budget would make recovery a loop.
 func TestRebuildLifecycleFlagsTrackTheRebuild(t *testing.T) {
 	h := newRenderWatchHarness(t)
 
@@ -867,116 +864,126 @@ func TestRebuildLifecycleFlagsTrackTheRebuild(t *testing.T) {
 	if h.r.rebuildStarted() {
 		t.Fatal("rebuildStarted during a rebuild reported a change")
 	}
-	if !h.r.useRebuildRetry() {
-		t.Fatal("the first retry was refused")
-	}
-	if h.r.useRebuildRetry() {
-		t.Fatal("a second retry was allowed in the same episode")
-	}
-	// The retry is itself a rebuild: entering one again must not refund it.
-	h.r.rebuildInFlight = false
-	h.r.rebuildStarted()
-	if !h.r.rebuildRetryUsed {
-		t.Fatal("re-entering a rebuild refunded the retry budget")
-	}
-
 	if !h.r.navigationCommitted(h.now) {
 		t.Fatal("the navigation that ended the rebuild reported nothing")
 	}
 	if h.r.rebuildInFlight {
 		t.Fatal("navigationCommitted left the rebuild in flight")
 	}
-	if h.r.rebuildRetryUsed {
-		t.Fatal("a rebuild that succeeded did not restore the retry budget")
-	}
 	if h.r.navigationCommitted(h.now) {
 		t.Fatal("an ordinary navigation reported the end of a rebuild")
 	}
 }
 
-// TestRebuildFlagsClearedOnStop: the window is being destroyed, so nothing may
-// keep painting an indicator or scheduling a retry against it.
+func TestRebuildFailedClearsInFlightIndicator(t *testing.T) {
+	h := newRenderWatchHarness(t)
+	if h.r.rebuildFailed() {
+		t.Fatal("rebuildFailed reported change when no rebuild was in flight")
+	}
+	h.r.rebuildStarted()
+	if !h.r.rebuildFailed() {
+		t.Fatal("rebuildFailed did not clear rebuildInFlight on exhaustion")
+	}
+	if h.r.rebuildInFlight {
+		t.Fatal("rebuildInFlight remained set after rebuildFailed")
+	}
+	if h.r.rebuildFailed() {
+		t.Fatal("second rebuildFailed reported a change")
+	}
+}
+
 func TestRebuildFlagsClearedOnStop(t *testing.T) {
 	h := newRenderWatchHarness(t)
 	h.r.rebuildStarted()
-	h.r.useRebuildRetry()
 
 	h.r.stop()
-	if h.r.rebuildInFlight || h.r.rebuildRetryUsed {
-		t.Fatalf("stop left rebuild state behind: inFlight=%v retryUsed=%v",
-			h.r.rebuildInFlight, h.r.rebuildRetryUsed)
+	if h.r.rebuildInFlight {
+		t.Fatal("stop left rebuildInFlight set")
 	}
 }
 
-// TestClassifyWebviewError pins the policy that replaced edge's unconditional
-// os.Exit(1). The teardown case is the incident: E_ABORT on a controller
-// creation the user aborted by closing the window is a normal close.
-func TestClassifyWebviewError(t *testing.T) {
-	tests := []struct {
-		name string
-		in   webviewErrorInputs
-		want webviewErrorDisposition
-	}{
-		{
-			name: "closing the window mid-rebuild is not a crash",
-			in:   webviewErrorInputs{shuttingDown: true, rebuildInFlight: true},
-			want: webviewErrorIgnore,
-		},
-		{
-			name: "teardown outranks a boot failure",
-			in:   webviewErrorInputs{shuttingDown: true},
-			want: webviewErrorIgnore,
-		},
-		{
-			name: "no controller has ever come up",
-			in:   webviewErrorInputs{},
-			want: webviewErrorFatalStartup,
-		},
-		{
-			name: "a failed rebuild is worth one retry",
-			in:   webviewErrorInputs{rebuildInFlight: true},
-			want: webviewErrorRetryRebuild,
-		},
-		{
-			name: "a rebuild that failed twice is unrecoverable",
-			in:   webviewErrorInputs{rebuildInFlight: true, rebuildRetryUsed: true},
-			want: webviewErrorFatalRuntime,
-		},
-		{
-			name: "a fatal error on a live controller is not a boot failure",
-			in:   webviewErrorInputs{controllerReady: true},
-			want: webviewErrorFatalRuntime,
-		},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			if got := classifyWebviewError(tt.in); got != tt.want {
-				t.Fatalf("classifyWebviewError(%+v) = %d, want %d", tt.in, got, tt.want)
-			}
-		})
-	}
-}
-
-// TestRebuildRetryCannotLoop walks the whole escalation the way the host does:
-// two failed rebuilds end at a visible fatal exit, never at a third attempt.
-func TestRebuildRetryCannotLoop(t *testing.T) {
+func TestWatchdogStandsDownWhileRecoveryPending(t *testing.T) {
 	h := newRenderWatchHarness(t)
-	inputs := func() webviewErrorInputs {
-		return webviewErrorInputs{
-			rebuildInFlight:  h.r.rebuildInFlight,
-			rebuildRetryUsed: h.r.rebuildRetryUsed,
-		}
+	h.in.recoveryPending = true
+	if reason := h.r.standDownReasonAt(h.in, h.now); reason != renderStandDownRecovering {
+		t.Fatalf("standDownReasonAt(recoveryPending=true) = %q, want %q", reason, renderStandDownRecovering)
+	}
+}
+
+func TestRecoveryNavigationCorrelationRejectsFailedUnrelatedAndSuperseded(t *testing.T) {
+	h := newRenderWatchHarness(t)
+	ep, opened := h.r.beginEpisode()
+	if !opened || ep == 0 {
+		t.Fatal("failed to open episode")
+	}
+	h.r.expectRecoveryNavigation()
+
+	// An earlier navigation completing before recovery's NavigationStarting
+	// fired must not satisfy the episode.
+	if h.r.acceptNavigationCompleted(true, nil, 9, true) {
+		t.Fatal("accepted completion before recovery navigation started")
 	}
 
-	h.r.rebuildStarted()
-	if got := classifyWebviewError(inputs()); got != webviewErrorRetryRebuild {
-		t.Fatalf("first rebuild failure = %d, want a retry", got)
-	}
-	h.r.useRebuildRetry()
+	// Recovery navigation 10 starts.
+	h.r.navigationStarted(10)
 
-	// The retry re-enters rebuildWebView, which re-asserts the flag.
-	h.r.rebuildStarted()
-	if got := classifyWebviewError(inputs()); got != webviewErrorFatalRuntime {
-		t.Fatalf("second rebuild failure = %d, want a fatal exit", got)
+	// Earlier navigation 9 completing (even successfully) is rejected.
+	if h.r.acceptNavigationCompleted(true, nil, 9, true) {
+		t.Fatal("accepted unrelated earlier navigation id")
+	}
+
+	// Failed completion of navigation 10 marks recoveryNavFailed and is rejected.
+	if h.r.acceptNavigationCompleted(false, nil, 10, true) {
+		t.Fatal("accepted failed navigation")
+	}
+	if h.r.acceptRecoveryProbe(ep) {
+		t.Fatal("probe remained eligible after tracked recovery navigation failed")
+	}
+	if h.r.recordRecoveryProbeResult(ep, 0, renderPingScript) {
+		t.Fatal("probe succeeded after tracked recovery navigation failed")
+	}
+
+	// A superseding navigation 11 resets recoveryNavFailed and succeeds.
+	h.r.navigationStarted(11)
+	if !h.r.acceptRecoveryProbe(ep) {
+		t.Fatal("probe should be eligible for superseding navigation")
+	}
+	// Superseded navigation 10's late failure does not poison navigation 11.
+	if h.r.acceptNavigationCompleted(false, nil, 10, true) {
+		t.Fatal("accepted failed superseded navigation")
+	}
+	if !h.r.acceptRecoveryProbe(ep) {
+		t.Fatal("superseded navigation failure poisoned the active navigation")
+	}
+	if !h.r.acceptNavigationCompleted(true, nil, 11, true) {
+		t.Fatal("rejected successful superseding recovery navigation")
+	}
+}
+
+func TestRecoveryProbeConfirmsSlowLoadingLiveDocument(t *testing.T) {
+	h := newRenderWatchHarness(t)
+	ep, _ := h.r.beginEpisode()
+	h.r.expectRecoveryNavigation()
+
+	// Before NavigationStarting fires, a probe cannot confirm recovery.
+	if h.r.acceptRecoveryProbe(ep) {
+		t.Fatal("probe accepted before NavigationStarting")
+	}
+
+	h.r.navigationStarted(42)
+	// Error-page result ("0") or failed HRESULT must not confirm liveness.
+	if h.r.recordRecoveryProbeResult(ep, 0, "0") {
+		t.Fatal("error-page probe result confirmed recovery")
+	}
+	if h.r.recordRecoveryProbeResult(ep, 0x80004005, renderPingScript) {
+		t.Fatal("failed HRESULT probe confirmed recovery")
+	}
+	// Valid live-document result ("1") confirms recovery for the current episode.
+	if !h.r.recordRecoveryProbeResult(ep, 0, renderPingScript) {
+		t.Fatal("valid live-document probe did not confirm recovery")
+	}
+	// Wrong episode is rejected.
+	if h.r.recordRecoveryProbeResult(ep+1, 0, renderPingScript) {
+		t.Fatal("mismatched episode confirmed recovery")
 	}
 }

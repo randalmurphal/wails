@@ -4,13 +4,15 @@ package application
 
 import (
 	"errors"
+	"sync/atomic"
 	"time"
 	"unsafe"
 )
 
 type macosWebviewWindow struct {
-	nsWindow unsafe.Pointer // NSWindow*
-	parent   *WebviewWindow
+	nsWindow             unsafe.Pointer // NSWindow*
+	parent               *WebviewWindow
+	forwardingRegistered atomic.Bool
 
 	// macosWindowNative is the backend's own state: empty for cgo, which keeps
 	// it on the Objective-C side; the purego backend holds it here.

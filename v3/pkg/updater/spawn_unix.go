@@ -24,3 +24,8 @@ func wrapHelperSpawnError(err error) error {
 func startHelper(cmd *exec.Cmd) error {
 	return cmd.Start()
 }
+
+func startRelaunchedApp(cmd *exec.Cmd) error {
+	applyDetachAttrs(cmd)
+	return cmd.Start()
+}

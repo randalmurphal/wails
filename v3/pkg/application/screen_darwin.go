@@ -166,7 +166,15 @@ Screen* getAllScreens(int* outCount) {
 Screen getScreenForWindow(void* window){
 	@autoreleasepool {
 		NSScreen* screen = ((NSWindow*)window).screen;
-		return processScreen(screen, primaryScreenHeight());
+		NSScreen* primaryScreen = [[NSScreen screens] firstObject];
+		if (primaryScreen == NULL) {
+			primaryScreen = [NSScreen mainScreen];
+		}
+		CGFloat primaryHeight = primaryScreen != NULL ? [primaryScreen frame].size.height : 0;
+		Screen result = processScreen(screen, primaryHeight);
+		NSScreen* effective = screen != NULL ? screen : [NSScreen mainScreen];
+		result.isPrimary = (effective != NULL && primaryScreen != NULL && [effective isEqual:primaryScreen]);
+		return result;
 	}
 }
 
@@ -276,7 +284,7 @@ func allScreens() []*Screen {
 
 func getScreenForWindow(window *macosWebviewWindow) (*Screen, error) {
 	cScreen := C.getScreenForWindow(window.nsWindow)
-	return cachedScreenForNativeScreen(globalApplication.Screen, cScreenToScreen(cScreen))
+	return cScreenToScreen(cScreen), nil
 }
 
 func getScreenForSystray(systray *macosSystemTray) (*Screen, error) {
@@ -284,5 +292,5 @@ func getScreenForSystray(systray *macosSystemTray) (*Screen, error) {
 	// https://stackoverflow.com/a/5875019/4188138
 	window := C.getWindowForSystray(systray.nsStatusItem)
 	cScreen := C.getScreenForWindow(window)
-	return cachedScreenForNativeScreen(globalApplication.Screen, cScreenToScreen(cScreen))
+	return cScreenToScreen(cScreen), nil
 }
