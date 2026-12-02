@@ -404,7 +404,7 @@ func TestNavigationCompletedCallbackGatesRecoveryOnSuccessAndNavID(t *testing.T)
 }
 
 func TestPostRebuildFailedNavigationClearsIndicatorOnBudgetExhaustion(t *testing.T) {
-	probe := &threadProbeApp{}
+	probe := &threadProbeApp{platformApp: &windowsApp{}}
 	previous := globalApplication
 	globalApplication = &App{
 		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
