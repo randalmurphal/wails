@@ -390,7 +390,86 @@ func TestMacosRunAndConcurrentShowDoNotDeadlock(t *testing.T) {
 				spy.visibleAfterRun.Load(), w.options.Hidden, w.isHiddenRequested())
 		}
 	})
+
+	t.Run("navigation showIfNotHiddenOnUIThread never overwrites queued Hide", func(t *testing.T) {
+		probe := &threadProbeApp{}
+		prevApp := globalApplication
+		globalApplication = &App{impl: probe, running: true}
+		t.Cleanup(func() { globalApplication = prevApp })
+
+		var spy *darwinRunSpyImpl
+		prevFactory := newWebviewWindowImpl
+		newWebviewWindowImpl = func(w *WebviewWindow) webviewWindowImpl {
+			realImpl := newWindowImpl(w)
+			spy = &darwinRunSpyImpl{webviewWindowImpl: realImpl, parent: w}
+			return spy
+		}
+		t.Cleanup(func() { newWebviewWindowImpl = prevFactory })
+
+		w := &WebviewWindow{
+			options:        WebviewWindowOptions{Hidden: false},
+			eventListeners: make(map[uint][]*WindowEventListener),
+			eventHooks:     make(map[uint][]*WindowEventListener),
+		}
+		probe.onMain.Store(true)
+		w.Run()
+
+		// Off-thread Hide records hidden intent and queues applyVisibilityOnUIThread.
+		probe.onMain.Store(false)
+		hideDone := make(chan struct{})
+		go func() {
+			w.Hide()
+			close(hideDone)
+		}()
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			probe.mu.Lock()
+			queued := len(probe.pending)
+			probe.mu.Unlock()
+			if queued >= 1 {
+				break
+			}
+			time.Sleep(time.Millisecond)
+		}
+
+		// First navigation fires on UI thread before queued Hide runs:
+		// showIfNotHiddenOnUIThread must NOT call Show or flip hidden intent.
+		probe.onMain.Store(true)
+		if w.showIfNotHiddenOnUIThread() {
+			t.Fatal("showIfNotHiddenOnUIThread returned true despite queued Hide")
+		}
+		probe.runPending()
+		select {
+		case <-hideDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("Hide did not complete")
+		}
+		if spy.shows.Load() != 0 || spy.visibleAfterRun.Load() || !w.options.Hidden {
+			t.Fatalf("shows=%d visible=%v hidden=%v, want 0, false, true",
+				spy.shows.Load(), spy.visibleAfterRun.Load(), w.options.Hidden)
+		}
+	})
+
+	t.Run("pre-activation runOrDeferToAppRun does not block main thread", func(t *testing.T) {
+		probe := &activationBlockedApp{}
+		app := &App{impl: probe, running: true}
+		prevApp := globalApplication
+		globalApplication = app
+		t.Cleanup(func() { globalApplication = prevApp })
+
+		ran := make(chan struct{}, 1)
+		app.runOrDeferToAppRun(runnableFunc(func() { ran <- struct{}{} }))
+		select {
+		case <-ran:
+		case <-time.After(2 * time.Second):
+			t.Fatal("deferred runnable did not start off the main thread")
+		}
+	})
 }
+
+type runnableFunc func()
+
+func (f runnableFunc) Run() { f() }
 
 // TestScreenStringsSurviveAutoreleasePool guards against storing autoreleased
 // UTF8String buffers in the C Screen struct (#5556). getAllScreens runs inside

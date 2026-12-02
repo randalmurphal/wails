@@ -75,9 +75,10 @@ type windowsWebviewWindow struct {
 	// dies again on every rebuild gives up after maxWebviewRecoveryAttempts
 	// rather than respawning WebView2 processes forever.
 	// Main-thread only, like the rest of the webview state.
-	webviewRecoveryAttempts  int
-	webviewRecoveryPending   bool
-	rebuildNavFailurePending bool
+	webviewRecoveryAttempts      int
+	webviewRecoveryPending       bool
+	webviewRecoveryPendingAction webviewRecoveryAction
+	rebuildNavFailurePending     bool
 	// renderRecovery is the renderer liveness watchdog and the recovery
 	// episode it (or a RENDER_PROCESS_UNRESPONSIVE notification) opens.
 	// Main-thread only. See webview_window_windows_renderwatch.go.
@@ -3100,11 +3101,12 @@ func (w *windowsWebviewWindow) navigationCompleted(
 		w.focus()
 	}
 
-	// Only call parent.Show() if not hidden and show was requested but window wasn't shown yet
-	// The new robust show() method handles window visibility independently
-	if !w.parent.options.Hidden {
+	// Only apply visibility if not hidden and show was requested before the
+	// window was shown; use showIfNotHiddenOnUIThread so an off-thread Hide()
+	// request cannot be overwritten by first-navigation completion.
+	if !w.parent.isHiddenRequested() {
 		if w.showRequested && !w.windowShown {
-			w.parent.Show()
+			w.parent.showIfNotHiddenOnUIThread()
 		}
 		w.update()
 	}
@@ -3121,7 +3123,7 @@ func (w *windowsWebviewWindow) navigationCompleted(
 	// flip it, so these two flags alone identify both cases.
 	// Also re-hide if the window was minimized before the first navigation
 	// completed so a minimized visual-hosted controller never resurfaces.
-	if (!w.windowShown && !w.showRequested) || w.isMinimised() {
+	if (!w.windowShown && !w.showRequested) || w.parent.isHiddenRequested() || w.isMinimised() {
 		_ = w.chromium.Hide()
 	}
 }
@@ -3586,7 +3588,7 @@ func (w *windowsWebviewWindow) resetWebviewRecoveryBudget() {
 // Work is deferred out of the callback via InvokeAsync, per WebView2 guidance
 // about not calling controller methods reentrantly from an event handler.
 func (w *windowsWebviewWindow) processFailed(sender *edge.ICoreWebView2, args *edge.ICoreWebView2ProcessFailedEventArgs) {
-	if w.webviewRecoveryPending || w.isWindowTearingDown() {
+	if w.isWindowTearingDown() {
 		return
 	}
 	if sender != nil && w.chromium != nil && w.chromium.WebView() != nil && sender != w.chromium.WebView() {
@@ -3601,6 +3603,18 @@ func (w *windowsWebviewWindow) processFailed(sender *edge.ICoreWebView2, args *e
 	action := webviewRecoveryActionFor(kind)
 	if action == webviewRecoveryNone {
 		globalApplication.info("webview2: process failed (kind=%s%s); leaving recovery to the browser process", kind, processFailureDetails(args))
+		return
+	}
+
+	if w.webviewRecoveryPending {
+		// If a renderer re-navigation was queued for this controller and the
+		// browser process died before it ran, upgrade the queued callback in
+		// place to a full controller rebuild instead of navigating a dead
+		// controller.
+		if action == webviewRecoveryRebuild && w.webviewRecoveryPendingAction == webviewRecoveryRenavigate {
+			w.webviewRecoveryPendingAction = webviewRecoveryRebuild
+			globalApplication.error("webview2: process failed (kind=%s%s); upgrading queued renderer recovery to controller rebuild", kind, processFailureDetails(args))
+		}
 		return
 	}
 
@@ -3621,18 +3635,9 @@ func (w *windowsWebviewWindow) processFailed(sender *edge.ICoreWebView2, args *e
 		return
 	}
 
-	// Work out what recovery would actually do before spending an attempt from
-	// the budget, so a no-op does not eat into it.
-	var restore func()
-	switch action {
-	case webviewRecoveryRebuild:
-		restore = func() {
-			if origin != nil && w.chromium != origin {
-				return
-			}
-			w.rebuildWebViewWithReason("browser process exited")
-		}
-	case webviewRecoveryRenavigate:
+	// Check preconditions before spending an attempt from the budget, so a
+	// no-op does not eat into it.
+	if action == webviewRecoveryRenavigate {
 		// While a render-recovery episode is already active, that episode owns
 		// renderer recovery and its escalation deadline; do not queue a parallel
 		// re-navigation outside the episode.
@@ -3643,21 +3648,12 @@ func (w *windowsWebviewWindow) processFailed(sender *edge.ICoreWebView2, args *e
 			globalApplication.error("webview2: no navigation available for renderer recovery")
 			return
 		}
-		restore = func() {
-			if w.isWindowTearingDown() || (origin != nil && w.chromium != origin) {
-				return
-			}
-			if w.lastNavigatedURL != "" {
-				w.setURL(w.lastNavigatedURL)
-			} else {
-				w.webviewNavigationCompleted = false
-				w.chromium.NavigateToString(w.parent.options.HTML)
-				w.setWebviewSuspended(false)
-			}
-		}
 	}
 
 	if !w.beginWebviewRecovery() {
+		if w.renderRecovery.rebuildFailed() {
+			w.repaintRenderRecoveryIndicator()
+		}
 		globalApplication.error(
 			"webview2: process failed (kind=%s%s) and %d consecutive recovery attempts have not restored the webview; giving up, the window will stay blank until the application restarts",
 			kind, processFailureDetails(args), maxWebviewRecoveryAttempts,
@@ -3670,9 +3666,27 @@ func (w *windowsWebviewWindow) processFailed(sender *edge.ICoreWebView2, args *e
 	// InvokeAsync runs inline on the UI thread; the goroutine forces a post
 	// so controller creation happens after the WebView2 event handler returns.
 	w.webviewRecoveryPending = true
+	w.webviewRecoveryPendingAction = action
 	go InvokeAsync(func() {
-		defer func() { w.webviewRecoveryPending = false }()
-		restore()
+		queuedAction := w.webviewRecoveryPendingAction
+		defer func() {
+			w.webviewRecoveryPending = false
+			w.webviewRecoveryPendingAction = webviewRecoveryNone
+		}()
+		if w.isWindowTearingDown() || (origin != nil && w.chromium != origin) {
+			return
+		}
+		if queuedAction == webviewRecoveryRebuild {
+			w.rebuildWebViewWithReason("browser process exited")
+			return
+		}
+		if w.lastNavigatedURL != "" {
+			w.setURL(w.lastNavigatedURL)
+		} else if w.parent.options.HTML != "" {
+			w.webviewNavigationCompleted = false
+			w.chromium.NavigateToString(w.parent.options.HTML)
+			w.setWebviewSuspended(false)
+		}
 	})
 }
 
@@ -3710,7 +3724,11 @@ func (w *windowsWebviewWindow) rebuildWebViewWithReason(reason string) {
 	// recovery against the replacement controller.
 	if !w.webviewRecoveryPending {
 		w.webviewRecoveryPending = true
-		defer func() { w.webviewRecoveryPending = false }()
+		w.webviewRecoveryPendingAction = webviewRecoveryRebuild
+		defer func() {
+			w.webviewRecoveryPending = false
+			w.webviewRecoveryPendingAction = webviewRecoveryNone
+		}()
 	}
 	for {
 		// A window destroyed between the failure and this callback has no HWND to

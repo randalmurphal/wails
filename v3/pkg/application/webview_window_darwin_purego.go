@@ -522,8 +522,7 @@ func (w *macosWebviewWindow) run() {
 				if options.CSS != "" {
 					runOnMain(func() { w.injectCSS(options.CSS) })
 				}
-				if !w.parent.isHiddenRequested() {
-					w.parent.Show()
+				if w.parent.showIfNotHiddenOnUIThread() {
 					w.setHasShadow(!options.Mac.DisableShadow)
 					w.setAlwaysOnTop(options.AlwaysOnTop)
 				} else {
@@ -532,8 +531,11 @@ func (w *macosWebviewWindow) run() {
 					var cancel func()
 					cancel = w.parent.OnWindowEvent(events.Mac.WindowDidBecomeKey, func(_ *WindowEvent) {
 						InvokeAsync(func() {
+							if w.parent.isHiddenRequested() {
+								return
+							}
 							if !w.isVisible() {
-								w.parent.Show()
+								w.parent.showIfNotHiddenOnUIThread()
 							}
 							w.setHasShadow(!options.Mac.DisableShadow)
 							w.setAlwaysOnTop(options.AlwaysOnTop)

@@ -537,11 +537,7 @@ func (w *WebviewWindow) setVisibilityRequest(hidden bool) bool {
 	return started
 }
 
-// isHiddenRequested reports the current desired hidden state, safe to call
-// from any goroutine (including async navigation-completion callbacks).
-func (w *WebviewWindow) isHiddenRequested() bool {
-	w.visibilityLock.Lock()
-	defer w.visibilityLock.Unlock()
+func (w *WebviewWindow) hiddenRequestedLocked() bool {
 	switch w.visibilityOverride {
 	case 1:
 		return false
@@ -552,20 +548,52 @@ func (w *WebviewWindow) isHiddenRequested() bool {
 	}
 }
 
+// isHiddenRequested reports the current desired hidden state, safe to call
+// from any goroutine (including async navigation-completion callbacks).
+func (w *WebviewWindow) isHiddenRequested() bool {
+	w.visibilityLock.Lock()
+	defer w.visibilityLock.Unlock()
+	return w.hiddenRequestedLocked()
+}
+
 // applyVisibilityOnUIThread reconciles w.options.Hidden and the native window
-// to the latest requested visibility. Must run on the UI thread.
+// to the latest requested visibility. Must run on the UI thread (or under
+// visibilityLock in server mode where InvokeSync runs inline).
 func (w *WebviewWindow) applyVisibilityOnUIThread() {
 	impl := w.windowImpl()
 	if impl == nil || w.isDestroyed() {
 		return
 	}
-	hidden := w.isHiddenRequested()
+	w.visibilityLock.Lock()
+	hidden := w.hiddenRequestedLocked()
 	w.options.Hidden = hidden
+	w.visibilityLock.Unlock()
 	if hidden {
 		impl.hide()
 	} else {
 		impl.show()
 	}
+}
+
+// showIfNotHiddenOnUIThread shows the native window only when the latest
+// visibility request is still visible, without overwriting a newer Hide()
+// request. Must run on the UI thread.
+func (w *WebviewWindow) showIfNotHiddenOnUIThread() bool {
+	impl := w.windowImpl()
+	if impl == nil || w.isDestroyed() {
+		return false
+	}
+	w.visibilityLock.Lock()
+	hidden := w.hiddenRequestedLocked()
+	if !hidden {
+		w.options.Hidden = false
+	}
+	w.visibilityLock.Unlock()
+	if hidden {
+		return false
+	}
+	impl.show()
+	return true
 }
 
 func (w *WebviewWindow) Run() {
@@ -628,9 +656,14 @@ func (w *WebviewWindow) runWithVisible(forceShow bool) {
 		// Reconcile if a concurrent Show()/Hide() flipped desired visibility
 		// while impl.run() was initializing.
 		if !w.isDestroyed() {
-			finalHidden := w.isHiddenRequested()
-			if finalHidden != initialHidden {
+			w.visibilityLock.Lock()
+			finalHidden := w.hiddenRequestedLocked()
+			changed := finalHidden != initialHidden
+			if changed {
 				w.options.Hidden = finalHidden
+			}
+			w.visibilityLock.Unlock()
+			if changed {
 				if finalHidden {
 					impl.hide()
 				} else {

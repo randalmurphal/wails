@@ -1,7 +1,9 @@
 package updater
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -186,5 +188,45 @@ func TestDiscardStagingRemovesUnclaimedDirUpdatesStateAndRetriesFailures(t *test
 	}
 	if got := u.State(); got != StateAvailable {
 		t.Fatalf("state after DiscardStaging = %s, want %s", got, StateAvailable)
+	}
+}
+
+func TestFailWithCleanupRetainsUnremovableStagingDirWithoutExposingPayload(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("directory chmod 0500 read-only guard requires non-root Unix")
+	}
+	stageDir := t.TempDir()
+	payload := filepath.Join(stageDir, "app.bin")
+	if err := os.WriteFile(payload, []byte("payload"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(stageDir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(stageDir, 0o700) })
+
+	u := New(nil)
+	err := u.failWithCleanup(StageInstall, "github", stageDir, context.Canceled)
+	if !errors.Is(err, context.Canceled) || !strings.Contains(err.Error(), "remove staging dir") {
+		t.Fatalf("failWithCleanup error = %v, want context.Canceled + remove staging dir error", err)
+	}
+	if got := u.DownloadedPath(); got != "" {
+		t.Fatalf("DownloadedPath after failed cleanup = %q, want empty", got)
+	}
+	if got := u.State(); got != StateError {
+		t.Fatalf("state after failed cleanup = %s, want %s", got, StateError)
+	}
+	if err := u.DiscardStaging(); err == nil {
+		t.Fatal("DiscardStaging succeeded while staging dir was still read-only")
+	}
+
+	if err := os.Chmod(stageDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := u.DiscardStaging(); err != nil {
+		t.Fatalf("DiscardStaging retry after unlock = %v, want nil", err)
+	}
+	if _, err := os.Stat(stageDir); !os.IsNotExist(err) {
+		t.Fatalf("staging dir still exists after DiscardStaging retry: err=%v", err)
 	}
 }

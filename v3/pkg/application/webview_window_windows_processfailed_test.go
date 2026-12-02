@@ -439,3 +439,58 @@ func TestPostRebuildFailedNavigationClearsIndicatorOnBudgetExhaustion(t *testing
 		t.Fatal("failed post-rebuild navigation with exhausted budget left rebuildInFlight stuck true")
 	}
 }
+
+func TestBrowserExitUpgradesPendingRendererRenavigateAndExhaustedBudgetClearsIndicator(t *testing.T) {
+	previous := globalApplication
+	globalApplication = &App{
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		impl:   &windowsApp{},
+	}
+	t.Cleanup(func() { globalApplication = previous })
+
+	makeProcessFailedArgs := func(kind edge.COREWEBVIEW2_PROCESS_FAILED_KIND) *edge.ICoreWebView2ProcessFailedEventArgs {
+		vtable := new([4]edge.ComProc)
+		vtable[0] = edge.NewComProc(func(_ uintptr, _ uintptr, out uintptr) uintptr {
+			*(*uintptr)(unsafe.Pointer(out)) = 0
+			return 0x80004002 // E_NOINTERFACE for ProcessFailedEventArgs2
+		})
+		vtable[3] = edge.NewComProc(func(_ uintptr, out uintptr) uintptr {
+			*(*uint32)(unsafe.Pointer(out)) = uint32(kind)
+			return 0
+		})
+		obj := &struct{ vtbl unsafe.Pointer }{vtbl: unsafe.Pointer(vtable)}
+		return (*edge.ICoreWebView2ProcessFailedEventArgs)(unsafe.Pointer(obj))
+	}
+
+	t.Run("browser exit upgrades pending renderer renavigation in place", func(t *testing.T) {
+		w := newTestMenuWindow(t)
+		w.webviewRecoveryPending = true
+		w.webviewRecoveryPendingAction = webviewRecoveryRenavigate
+		w.webviewRecoveryAttempts = 1
+
+		args := makeProcessFailedArgs(edge.COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED)
+		w.processFailed(nil, args)
+
+		if w.webviewRecoveryPendingAction != webviewRecoveryRebuild {
+			t.Fatalf("pending action = %v, want webviewRecoveryRebuild", w.webviewRecoveryPendingAction)
+		}
+		if w.webviewRecoveryAttempts != 1 {
+			t.Fatalf("attempts = %d, want 1 (in-place upgrade must not double-charge budget)", w.webviewRecoveryAttempts)
+		}
+	})
+
+	t.Run("exhausted budget clears stuck rebuilding indicator", func(t *testing.T) {
+		w := newTestMenuWindow(t)
+		w.webviewRecoveryAttempts = maxWebviewRecoveryAttempts
+		w.renderRecovery.start(time.Now())
+		t.Cleanup(func() { w.renderRecovery.stop() })
+		w.renderRecovery.rebuildStarted()
+
+		args := makeProcessFailedArgs(edge.COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED)
+		w.processFailed(nil, args)
+
+		if w.renderRecovery.rebuildInFlight {
+			t.Fatal("browser exit with exhausted budget left rebuildInFlight stuck true")
+		}
+	})
+}

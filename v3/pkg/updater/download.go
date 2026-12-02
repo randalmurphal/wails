@@ -36,23 +36,11 @@ func (u *Updater) download(ctx context.Context, p Provider, rel *Release) (path,
 		return "", "", fmt.Errorf("updater: staging dir: %w", err)
 	}
 	tmpPath := filepath.Join(dir, ".artifact")
-
-	// Capture the directory in a local: the named result dir is reset to ""
-	// by the error-path returns, which would make a deferred RemoveAll(dir)
-	// a no-op and leave the temp directory (and partial artifact) behind.
 	tmpDir := dir
-
-	// Track success — on every error path we tear the directory down.
-	success := false
-	defer func() {
-		if !success {
-			_ = os.RemoveAll(tmpDir)
-		}
-	}()
 
 	f, err := os.Create(tmpPath)
 	if err != nil {
-		return "", "", fmt.Errorf("updater: create temp: %w", err)
+		return "", tmpDir, fmt.Errorf("updater: create temp: %w", err)
 	}
 	closed := false
 	defer func() {
@@ -71,7 +59,7 @@ func (u *Updater) download(ctx context.Context, p Provider, rel *Release) (path,
 		}
 		hasher, err = digestHasher(algo)
 		if err != nil {
-			return "", "", err
+			return "", tmpDir, err
 		}
 	}
 
@@ -93,17 +81,17 @@ func (u *Updater) download(ctx context.Context, p Provider, rel *Release) (path,
 	if err := p.Download(ctx, rel, wrappedDst, progressFn); err != nil {
 		_ = f.Close()
 		closed = true
-		return "", "", err
+		return "", tmpDir, err
 	}
 
 	if err := f.Sync(); err != nil {
 		_ = f.Close()
 		closed = true
-		return "", "", fmt.Errorf("updater: fsync: %w", err)
+		return "", tmpDir, fmt.Errorf("updater: fsync: %w", err)
 	}
 	if err := f.Close(); err != nil {
 		closed = true
-		return "", "", fmt.Errorf("updater: close: %w", err)
+		return "", tmpDir, fmt.Errorf("updater: close: %w", err)
 	}
 	closed = true
 
@@ -118,8 +106,7 @@ func (u *Updater) download(ctx context.Context, p Provider, rel *Release) (path,
 		u.lastDigest = hasher.Sum(nil)
 		u.mu.Unlock()
 	}
-	success = true
-	return tmpPath, dir, nil
+	return tmpPath, tmpDir, nil
 }
 
 // verify runs the configured verification rules against the digest computed

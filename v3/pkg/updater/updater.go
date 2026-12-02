@@ -311,19 +311,14 @@ func (u *Updater) DownloadAndInstall(ctx context.Context) error {
 
 	tmpPath, tmpDir, err := u.download(ctx, provider, pending)
 	if err != nil {
-		u.transition(StateError)
-		u.host.Emit(EventError, ErrorInfo{Stage: StageDownload, Message: err.Error(), Provider: provider.Name()})
-		return err
+		return u.failWithCleanup(StageDownload, provider.Name(), tmpDir, err)
 	}
 
 	u.transition(StateVerifying)
 	u.host.Emit(EventVerifying, pending)
 
 	if err := u.verify(tmpPath, pending); err != nil {
-		_ = os.RemoveAll(tmpDir)
-		u.transition(StateError)
-		u.host.Emit(EventError, ErrorInfo{Stage: StageVerify, Message: err.Error(), Provider: provider.Name()})
-		return err
+		return u.failWithCleanup(StageVerify, provider.Name(), tmpDir, err)
 	}
 
 	u.transition(StateInstalling)
@@ -331,10 +326,7 @@ func (u *Updater) DownloadAndInstall(ctx context.Context) error {
 
 	finalPath, err := finaliseDownload(tmpPath, pending.Artifact.Filename)
 	if err != nil {
-		_ = os.RemoveAll(tmpDir)
-		u.transition(StateError)
-		u.host.Emit(EventError, ErrorInfo{Stage: StageInstall, Message: err.Error(), Provider: provider.Name()})
-		return err
+		return u.failWithCleanup(StageInstall, provider.Name(), tmpDir, err)
 	}
 
 	// If the artifact is an archive (.zip / .tar.gz), unpack it now so the
@@ -344,17 +336,11 @@ func (u *Updater) DownloadAndInstall(ctx context.Context) error {
 	// downloaded .zip (a file). Non-archive artifacts pass through unchanged.
 	finalPath, _, err = maybeExtractInto(finalPath)
 	if err != nil {
-		_ = os.RemoveAll(tmpDir)
-		u.transition(StateError)
-		u.host.Emit(EventError, ErrorInfo{Stage: StageInstall, Message: err.Error(), Provider: provider.Name()})
-		return err
+		return u.failWithCleanup(StageInstall, provider.Name(), tmpDir, err)
 	}
 
 	if err := ctx.Err(); err != nil {
-		_ = os.RemoveAll(tmpDir)
-		u.transition(StateError)
-		u.host.Emit(EventError, ErrorInfo{Stage: StageInstall, Message: err.Error(), Provider: provider.Name()})
-		return err
+		return u.failWithCleanup(StageInstall, provider.Name(), tmpDir, err)
 	}
 
 	u.mu.Lock()
@@ -365,6 +351,32 @@ func (u *Updater) DownloadAndInstall(ctx context.Context) error {
 
 	u.host.Emit(EventUpdateReady, pending)
 	return nil
+}
+
+// failWithCleanup removes tmpDir on any failed or cancelled DownloadAndInstall
+// stage. If removal fails (e.g. Windows sharing violation), stagingDir is
+// retained with resolved="" so a later DiscardStaging or DownloadAndInstall
+// retry can reclaim it without exposing a restartable payload, and the cleanup
+// error is returned alongside cause.
+func (u *Updater) failWithCleanup(stage Stage, providerName, tmpDir string, cause error) error {
+	var rmErr error
+	if tmpDir != "" {
+		rmErr = os.RemoveAll(tmpDir)
+	}
+	u.mu.Lock()
+	if rmErr != nil {
+		u.stagingDir = tmpDir
+		u.resolved = ""
+	}
+	u.state = StateError
+	u.mu.Unlock()
+	if rmErr != nil {
+		cause = fmt.Errorf("%w (remove staging dir: %v)", cause, rmErr)
+	}
+	if u.host != nil {
+		u.host.Emit(EventError, ErrorInfo{Stage: stage, Message: cause.Error(), Provider: providerName})
+	}
+	return cause
 }
 
 // CheckAndInstall is the convenience method: it opens the update window

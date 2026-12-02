@@ -1101,6 +1101,18 @@ func (a *App) runOrDeferToAppRun(r runnable) {
 	// Unlock immediately to prevent deadlocks.
 	// No TOC/TOU risk here because a.running can never switch back to false.
 	a.runLock.Unlock()
+
+	if !a.isReadyForWindowInit() {
+		// On GTK4, running is set before pending shortcuts flush and before
+		// gtk_application_run activates. Run off the main thread so a
+		// pre-activation callback creating a window does not deadlock on
+		// waitForActivation().
+		go func() {
+			defer handlePanic()
+			r.Run()
+		}()
+		return
+	}
 	r.Run()
 }
 
