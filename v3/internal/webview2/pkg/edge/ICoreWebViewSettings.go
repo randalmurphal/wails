@@ -290,7 +290,7 @@ func (i *ICoreWebViewSettings) GetUserAgent() (string, error) {
 	var _userAgent *uint16
 	hr, _, _ := i.vtbl.GetUserAgent.Call(
 		uintptr(unsafe.Pointer(i)),
-		uintptr(unsafe.Pointer(_userAgent)),
+		uintptr(unsafe.Pointer(&_userAgent)),
 	)
 	if windows.Handle(hr) != windows.S_OK {
 		return "", windows.Errno(hr)

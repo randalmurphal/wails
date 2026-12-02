@@ -1455,12 +1455,13 @@ func (w *windowsWebviewWindow) show() {
 		// Start timeout to show WebView if navigation is delayed (fallback for efficiency mode)
 		if w.visibilityTimeout == nil {
 			w.visibilityTimeout = time.AfterFunc(3*time.Second, func() {
-				// Show WebView even if navigation hasn't completed
-				// This prevents permanent invisibility in efficiency mode
-				if !w.webviewNavigationCompleted && w.chromium != nil {
-					w.chromium.Show()
-				}
-				w.visibilityTimeout = nil
+				// Dispatch back to the Win32/COM UI thread before touching WebView2 or window state.
+				InvokeAsync(func() {
+					w.visibilityTimeout = nil
+					if !w.parent.isDestroyed() && w.windowShown && !w.webviewNavigationCompleted && w.chromium != nil {
+						w.chromium.Show()
+					}
+				})
 			})
 		}
 	}
@@ -2055,11 +2056,9 @@ func (w *windowsWebviewWindow) WndProc(msg uint32, wparam, lparam uintptr) uintp
 			width := int32(lparam & 0xFFFF)
 			height := int32((lparam >> 16) & 0xFFFF)
 			bounds := &edge.Rect{Left: 0, Top: 0, Right: width, Bottom: height}
-			InvokeSync(func() {
-				time.Sleep(1 * time.Nanosecond)
-				w.chromium.ResizeWithBounds(bounds)
-				w.parent.emit(events.Windows.WindowDidResize)
-			})
+			// WndProc already executes on the Win32 UI thread.
+			w.chromium.ResizeWithBounds(bounds)
+			w.parent.emit(events.Windows.WindowDidResize)
 		}
 		return 0
 
@@ -2321,6 +2320,7 @@ func (w *windowsWebviewWindow) resyncWebviewRasterizationScale() bool {
 	if controller3 == nil {
 		return false
 	}
+	defer controller3.Release()
 	dpiX, _ := w.DPI()
 	if dpiX == 0 {
 		return false
@@ -2503,21 +2503,22 @@ func (w *windowsWebviewWindow) processRequest(
 	args *edge.ICoreWebView2WebResourceRequestedEventArgs,
 ) {
 
-	// Setting the UserAgent on the CoreWebView2Settings clears the whole default UserAgent of the Edge browser, but
-	// we want to just append our ApplicationIdentifier. So we adjust the UserAgent for every request.
+	// Append the Wails user-agent identifier if setupChromium could not set it
+	// via ICoreWebView2Settings2, and attach the window ID header for asset/dev
+	// requests. Never kill the process if COM rejects a header mutation.
 	if reqHeaders, err := req.GetHeaders(); err == nil {
 		useragent, _ := reqHeaders.GetHeader(assetserver.HeaderUserAgent)
-		useragent = strings.Join([]string{useragent, assetserver.WailsUserAgentValue}, " ")
-		err = reqHeaders.SetHeader(assetserver.HeaderUserAgent, useragent)
-		if err != nil {
-			globalApplication.fatal("error setting UserAgent header: %w", err)
+		if !strings.Contains(useragent, assetserver.WailsUserAgentValue) {
+			useragent = strings.TrimSpace(strings.Join([]string{useragent, assetserver.WailsUserAgentValue}, " "))
+			if err = reqHeaders.SetHeader(assetserver.HeaderUserAgent, useragent); err != nil {
+				globalApplication.error("error setting UserAgent header: %w", err)
+			}
 		}
-		err = reqHeaders.SetHeader(
+		if err = reqHeaders.SetHeader(
 			webViewRequestHeaderWindowId,
 			strconv.FormatUint(uint64(w.parent.id), 10),
-		)
-		if err != nil {
-			globalApplication.fatal("error setting WindowId header: %w", err)
+		); err != nil {
+			globalApplication.error("error setting WindowId header: %w", err)
 		}
 		reqHeaders.Release()
 	}
@@ -2715,6 +2716,7 @@ func (w *windowsWebviewWindow) setupChromium(recovering bool) (ready bool) {
 	// the rasterization scale keeps exactly one writer.
 	if controller := chromium.GetController(); controller != nil {
 		if c3 := controller.GetICoreWebView2Controller3(); c3 != nil {
+			defer c3.Release()
 			wantDetection := !globalApplication.options.Windows.UseVisualHosting
 			if err := c3.PutShouldDetectMonitorScaleChanges(wantDetection); err != nil {
 				globalApplication.error("webview2: set monitor scale detection to %v: %v", wantDetection, err)
@@ -2821,6 +2823,18 @@ func (w *windowsWebviewWindow) setupChromium(recovering bool) (ready bool) {
 		return w.setupChromiumConfigError(recovering, err)
 	}
 
+	// Append the Wails User-Agent token once on the WebView settings instead of
+	// intercepting every third-party or localhost HTTP request on the UI thread.
+	if settings2 := settings.GetICoreWebView2Settings2(); settings2 != nil {
+		defer settings2.Release()
+		if ua, uaErr := settings2.GetUserAgent(); uaErr == nil && !strings.Contains(ua, assetserver.WailsUserAgentValue) {
+			nextUA := strings.TrimSpace(strings.Join([]string{ua, assetserver.WailsUserAgentValue}, " "))
+			if putErr := settings2.PutUserAgent(nextUA); putErr != nil {
+				globalApplication.warning("webview2: failed to set User-Agent: %v", putErr)
+			}
+		}
+	}
+
 	if debugMode && w.parent.options.OpenInspectorOnStartup {
 		chromium.OpenDevToolsWindow()
 	}
@@ -2846,7 +2860,16 @@ func (w *windowsWebviewWindow) setupChromium(recovering bool) (ready bool) {
 	if !hasPermissionPolicy {
 		chromium.SetGlobalPermission(edge.CoreWebView2PermissionStateAllow)
 	}
-	if err := chromium.AddWebResourceRequestedFilterWithError("*", edge.COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL); err != nil {
+	// Scope WebResourceRequested interception to http://wails.localhost* when
+	// serving embedded assets so unrelated origins (e.g., loopback API servers)
+	// do not synchronously bounce through the Win32 UI thread on every fetch.
+	// Keep "*" only when assets == nil (dev server mode) so dev-server requests
+	// still receive the x-wails-window-id header.
+	resourceFilter := "*"
+	if globalApplication.assets != nil {
+		resourceFilter = "http://wails.localhost*"
+	}
+	if err := chromium.AddWebResourceRequestedFilterWithError(resourceFilter, edge.COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL); err != nil {
 		return w.setupChromiumConfigError(recovering, err)
 	}
 

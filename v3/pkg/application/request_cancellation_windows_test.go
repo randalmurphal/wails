@@ -209,3 +209,47 @@ func TestWindowsCancellationKeepaliveContextLossReleasesAfterHandler(t *testing.
 		t.Fatal("context loss leaked keepalive registration")
 	}
 }
+
+func TestWindowsCancellationNetworkEnableZeroBuffers(t *testing.T) {
+	c, f := cancellationFixture(t)
+	var setupErr error
+	c.enableSession("", func(err error) { setupErr = err })
+	if setupErr != nil {
+		t.Fatal(setupErr)
+	}
+	if len(f.calls) == 0 || f.calls[0].method != "Network.enable" {
+		t.Fatalf("first call = %+v, want Network.enable", f.calls)
+	}
+	var params map[string]int
+	if err := json.Unmarshal([]byte(f.calls[0].params), &params); err != nil {
+		t.Fatalf("unmarshal Network.enable params: %v", err)
+	}
+	for _, key := range []string{"maxTotalBufferSize", "maxResourceBufferSize", "maxPostDataSize"} {
+		val, ok := params[key]
+		if !ok || val != 0 {
+			t.Errorf("Network.enable param %q = %d (present=%v), want 0", key, val, ok)
+		}
+	}
+}
+
+func TestWindowsCancellationDisabledSkipsDevToolsSession(t *testing.T) {
+	previous := globalApplication
+	globalApplication = &App{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	t.Cleanup(func() { globalApplication = previous })
+
+	w := &windowsWebviewWindow{
+		parent: &WebviewWindow{
+			options: WebviewWindowOptions{
+				Windows: WindowsWindow{DisableRequestCancellation: true},
+			},
+		},
+	}
+	readyCalled := false
+	w.startRequestCancellation(func() { readyCalled = true })
+	if !readyCalled {
+		t.Fatal("ready callback was not invoked when DisableRequestCancellation is true")
+	}
+	if w.requestCancellation != nil {
+		t.Fatal("requestCancellation session created despite DisableRequestCancellation")
+	}
+}

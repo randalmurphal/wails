@@ -38,7 +38,7 @@ type windowsRequestCancellation struct {
 }
 
 func (w *windowsWebviewWindow) startRequestCancellation(ready func()) {
-	if globalApplication.assets == nil {
+	if globalApplication.assets == nil || w.parent.options.Windows.DisableRequestCancellation {
 		ready()
 		return
 	}
@@ -79,7 +79,13 @@ type cancellationCommand struct {
 
 func (c *windowsRequestCancellation) enableSession(session string, done func(error)) {
 	commands := []cancellationCommand{
-		{method: "Network.enable", params: struct{}{}},
+		// Pass zero buffer sizes so DevTools NetworkHandler does not retain up
+		// to 100 MB of response bodies that request cancellation never reads.
+		{method: "Network.enable", params: map[string]int{
+			"maxTotalBufferSize":    0,
+			"maxResourceBufferSize": 0,
+			"maxPostDataSize":       0,
+		}},
 		{method: "Runtime.enable", params: struct{}{}},
 		{method: "Runtime.addBinding", params: map[string]string{"name": keepaliveBinding}},
 	}

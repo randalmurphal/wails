@@ -67,3 +67,65 @@ func TestWindowEventForwardingPreservesNativeCallbacks(t *testing.T) {
 		})
 	}
 }
+
+func drainWindowEvents() {
+	for {
+		select {
+		case <-windowEvents:
+		default:
+			return
+		}
+	}
+}
+
+func TestEmitSkipsDeadLetterWindowEventsWhenForwardingDisabled(t *testing.T) {
+	drainWindowEvents()
+	t.Cleanup(drainWindowEvents)
+
+	w := &WebviewWindow{
+		id:             42,
+		options:        WebviewWindowOptions{DisableWindowEventForwarding: true},
+		eventListeners: make(map[uint][]*WindowEventListener),
+		eventHooks:     make(map[uint][]*WindowEventListener),
+	}
+
+	// Emitting an event with no hooks, no listeners, and JS forwarding disabled
+	// must not block or push onto windowEvents (even past its 5-slot buffer).
+	for i := 0; i < cap(windowEvents)+10; i++ {
+		w.emit(events.Windows.WindowPaint)
+	}
+	if got := len(windowEvents); got != 0 {
+		t.Fatalf("queued %d dead-letter events, want 0", got)
+	}
+
+	// Registering a native listener enables emission for that event only.
+	cancelListener := w.OnWindowEvent(events.Windows.WindowPaint, func(*WindowEvent) {})
+	w.emit(events.Windows.WindowPaint)
+	if got := len(windowEvents); got != 1 {
+		t.Fatalf("queued %d events with listener, want 1", got)
+	}
+	drainWindowEvents()
+	cancelListener()
+
+	// After unsubscribing, dead-letter events are skipped again.
+	w.emit(events.Windows.WindowPaint)
+	if got := len(windowEvents); got != 0 {
+		t.Fatalf("queued %d events after unsubscribe, want 0", got)
+	}
+
+	// Registering a native hook also enables emission.
+	cancelHook := w.RegisterHook(events.Windows.WindowPaint, func(*WindowEvent) {})
+	w.emit(events.Windows.WindowPaint)
+	if got := len(windowEvents); got != 1 {
+		t.Fatalf("queued %d events with hook, want 1", got)
+	}
+	drainWindowEvents()
+	cancelHook()
+
+	// When JS forwarding is enabled (default), events are always emitted.
+	w.options.DisableWindowEventForwarding = false
+	w.emit(events.Windows.WindowPaint)
+	if got := len(windowEvents); got != 1 {
+		t.Fatalf("queued %d events with forwarding enabled, want 1", got)
+	}
+}

@@ -56,6 +56,11 @@ func (i *ICoreWebView2Controller4) AddRef() uintptr {
 	return refCounter
 }
 
+func (i *ICoreWebView2Controller4) Release() uintptr {
+	refCounter, _, _ := i.Vtbl.Release.Call(uintptr(unsafe.Pointer(i)))
+	return refCounter
+}
+
 func (i *ICoreWebView2Controller) GetICoreWebView2Controller4() *ICoreWebView2Controller4 {
 	var result *ICoreWebView2Controller4
 

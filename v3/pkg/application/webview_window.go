@@ -1801,10 +1801,30 @@ func (w *WebviewWindow) Focus() {
 	InvokeSync(w.impl.focus)
 }
 
+func (w *WebviewWindow) hasEventConsumers(eventID uint) bool {
+	if !w.options.DisableWindowEventForwarding {
+		return true
+	}
+	w.eventHooksLock.RLock()
+	hasHooks := len(w.eventHooks[eventID]) > 0
+	w.eventHooksLock.RUnlock()
+	if hasHooks {
+		return true
+	}
+	w.eventListenersLock.RLock()
+	hasListeners := len(w.eventListeners[eventID]) > 0
+	w.eventListenersLock.RUnlock()
+	return hasListeners
+}
+
 func (w *WebviewWindow) emit(eventType events.WindowEventType) {
+	eventID := uint(eventType)
+	if !w.hasEventConsumers(eventID) {
+		return
+	}
 	windowEvents <- &windowEvent{
 		WindowID: w.id,
-		EventID:  uint(eventType),
+		EventID:  eventID,
 	}
 }
 

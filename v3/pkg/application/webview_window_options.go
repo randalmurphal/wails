@@ -440,6 +440,13 @@ type WindowsWindow struct {
 
 	// PasswordAutosaveEnabled enables autosaving passwords
 	PasswordAutosaveEnabled bool
+
+	// DisableRequestCancellation skips attaching WebView2's DevTools Protocol
+	// request-cancellation session (Network/Runtime/Page/Fetch/Target domains)
+	// for windows that do not serve long-running abortable handlers from
+	// wails.localhost. Avoiding the persistent CDP session eliminates DevTools
+	// network/runtime tracking overhead and worker startup pauses.
+	DisableRequestCancellation bool
 }
 
 type Theme int

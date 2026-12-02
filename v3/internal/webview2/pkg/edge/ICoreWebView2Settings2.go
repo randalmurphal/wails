@@ -41,6 +41,11 @@ func (i *ICoreWebView2Settings2) AddRef() uintptr {
 	return refCounter
 }
 
+func (i *ICoreWebView2Settings2) Release() uintptr {
+	refCounter, _, _ := i.Vtbl.Release.Call(uintptr(unsafe.Pointer(i)))
+	return refCounter
+}
+
 func (i *ICoreWebViewSettings) GetICoreWebView2Settings2() *ICoreWebView2Settings2 {
 	var result *ICoreWebView2Settings2
 
@@ -59,7 +64,7 @@ func (i *ICoreWebView2Settings2) GetUserAgent() (string, error) {
 
 	hr, _, _ := i.Vtbl.GetUserAgent.Call(
 		uintptr(unsafe.Pointer(i)),
-		uintptr(unsafe.Pointer(_userAgent)),
+		uintptr(unsafe.Pointer(&_userAgent)),
 	)
 	if windows.Handle(hr) != windows.S_OK {
 		return "", syscall.Errno(hr)
