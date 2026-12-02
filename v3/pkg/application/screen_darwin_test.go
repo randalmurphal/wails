@@ -79,6 +79,7 @@ type darwinRunSpyImpl struct {
 	parent          *WebviewWindow
 	runs            atomic.Int32
 	shows           atomic.Int32
+	hides           atomic.Int32
 	visibleAfterRun atomic.Bool
 }
 
@@ -90,42 +91,100 @@ func (s *darwinRunSpyImpl) show() {
 	s.shows.Add(1)
 	s.visibleAfterRun.Store(true)
 }
+func (s *darwinRunSpyImpl) hide() {
+	s.hides.Add(1)
+	s.visibleAfterRun.Store(false)
+}
 func (s *darwinRunSpyImpl) on(uint) {}
 
 type activationBlockedApp struct {
 	threadProbeApp
+	activated  atomic.Bool
 	waitCalled atomic.Bool
+}
+
+func (a *activationBlockedApp) isActivated() bool {
+	return a.activated.Load()
 }
 
 func (a *activationBlockedApp) waitForActivation() {
 	a.waitCalled.Store(true)
 }
 
-// TestMacosRunAndConcurrentShowDoNotDeadlock exercises the real WebviewWindow.Run
-// and Show paths on macOS (both cgo and purego): synchronous RegisterHook inside
-// the real newWindowImpl, a single Show on a Hidden window in both race orderings,
-// and a pre-startup Show (ServiceStartup before the native loop activates).
+// TestMacosRunAndConcurrentShowDoNotDeadlock exercises the real WebviewWindow.Run,
+// Show, and Hide paths on macOS (both cgo and purego): synchronous RegisterHook
+// inside the real newWindowImpl, pre-activation Show (ServiceStartup and GTK4
+// post-running pre-activation error handlers), RegisterService error-handler
+// Show without runLock recursion, single Show on a Hidden window in both race
+// orderings, and queued Show followed by Hide without stale overwrites.
 func TestMacosRunAndConcurrentShowDoNotDeadlock(t *testing.T) {
-	t.Run("show before startup records visibility without blocking activation", func(t *testing.T) {
-		probe := &activationBlockedApp{}
-		prevApp := globalApplication
-		globalApplication = &App{impl: probe, running: false}
-		t.Cleanup(func() { globalApplication = prevApp })
+	t.Run("show before startup or GTK activation records visibility without blocking", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			running bool
+		}{
+			{name: "before running (ServiceStartup)", running: false},
+			{name: "running before GTK activation (shortcut error handler)", running: true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				probe := &activationBlockedApp{}
+				prevApp := globalApplication
+				globalApplication = &App{impl: probe, running: tc.running}
+				t.Cleanup(func() { globalApplication = prevApp })
 
+				w := &WebviewWindow{
+					options:        WebviewWindowOptions{Hidden: true},
+					eventListeners: make(map[uint][]*WindowEventListener),
+					eventHooks:     make(map[uint][]*WindowEventListener),
+				}
+				w.Show()
+				if probe.waitCalled.Load() {
+					t.Fatal("pre-activation Show waited for GTK activation on the main thread")
+				}
+				if w.isHiddenRequested() {
+					t.Fatal("pre-activation Show did not record visible intent")
+				}
+				if w.windowImpl() != nil {
+					t.Fatal("pre-activation Show initialized impl before activation")
+				}
+			})
+		}
+	})
+
+	t.Run("late RegisterService error handler calling Show does not deadlock on runLock", func(t *testing.T) {
+		probe := &activationBlockedApp{}
 		w := &WebviewWindow{
 			options:        WebviewWindowOptions{Hidden: true},
 			eventListeners: make(map[uint][]*WindowEventListener),
 			eventHooks:     make(map[uint][]*WindowEventListener),
 		}
-		w.Show()
-		if probe.waitCalled.Load() {
-			t.Fatal("pre-startup Show waited for GTK activation on the main thread")
+		var handlerRan atomic.Bool
+		app := &App{
+			impl:    probe,
+			running: true,
+			options: Options{
+				ErrorHandler: func(error) {
+					w.Show()
+					handlerRan.Store(true)
+				},
+			},
 		}
-		if w.options.Hidden {
-			t.Fatal("pre-startup Show did not clear Hidden for deferred pendingRun")
+		prevApp := globalApplication
+		globalApplication = app
+		t.Cleanup(func() { globalApplication = prevApp })
+
+		done := make(chan struct{})
+		go func() {
+			app.RegisterService(NewService(&struct{}{}))
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("RegisterService deadlocked calling ErrorHandler -> Show")
 		}
-		if w.windowImpl() != nil {
-			t.Fatal("pre-startup Show initialized impl before app started")
+		if !handlerRan.Load() || w.isHiddenRequested() {
+			t.Fatalf("handlerRan=%v hidden=%v, want true and false", handlerRan.Load(), w.isHiddenRequested())
 		}
 	})
 
@@ -259,6 +318,76 @@ func TestMacosRunAndConcurrentShowDoNotDeadlock(t *testing.T) {
 		if spy.runs.Load() != 1 || spy.shows.Load() != 1 || !spy.visibleAfterRun.Load() || w.options.Hidden {
 			t.Fatalf("runs=%d shows=%d visible=%v hidden=%v, want runs=1 shows=1 visible=true hidden=false",
 				spy.runs.Load(), spy.shows.Load(), spy.visibleAfterRun.Load(), w.options.Hidden)
+		}
+	})
+
+	t.Run("queued Show then Hide converges hidden without stale option overwrite", func(t *testing.T) {
+		probe := &threadProbeApp{}
+		prevApp := globalApplication
+		globalApplication = &App{impl: probe, running: true}
+		t.Cleanup(func() { globalApplication = prevApp })
+
+		var spy *darwinRunSpyImpl
+		prevFactory := newWebviewWindowImpl
+		newWebviewWindowImpl = func(w *WebviewWindow) webviewWindowImpl {
+			realImpl := newWindowImpl(w)
+			spy = &darwinRunSpyImpl{webviewWindowImpl: realImpl, parent: w}
+			return spy
+		}
+		t.Cleanup(func() { newWebviewWindowImpl = prevFactory })
+
+		w := &WebviewWindow{
+			options:        WebviewWindowOptions{Hidden: true},
+			eventListeners: make(map[uint][]*WindowEventListener),
+			eventHooks:     make(map[uint][]*WindowEventListener),
+		}
+		probe.onMain.Store(true)
+		w.Run()
+		probe.onMain.Store(false)
+
+		showDone := make(chan struct{})
+		hideDone := make(chan struct{})
+		go func() {
+			w.Show()
+			close(showDone)
+		}()
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			probe.mu.Lock()
+			queued := len(probe.pending)
+			probe.mu.Unlock()
+			if queued >= 1 {
+				break
+			}
+			time.Sleep(time.Millisecond)
+		}
+		go func() {
+			w.Hide()
+			close(hideDone)
+		}()
+		for time.Now().Before(deadline) {
+			probe.mu.Lock()
+			queued := len(probe.pending)
+			probe.mu.Unlock()
+			if queued >= 2 {
+				break
+			}
+			time.Sleep(time.Millisecond)
+		}
+
+		probe.onMain.Store(true)
+		probe.runPending()
+
+		for _, ch := range []chan struct{}{showDone, hideDone} {
+			select {
+			case <-ch:
+			case <-time.After(2 * time.Second):
+				t.Fatal("Show/Hide did not complete after draining UI queue")
+			}
+		}
+		if spy.visibleAfterRun.Load() || !w.options.Hidden || !w.isHiddenRequested() {
+			t.Fatalf("visible=%v options.Hidden=%v requested=%v, want false, true, true",
+				spy.visibleAfterRun.Load(), w.options.Hidden, w.isHiddenRequested())
 		}
 	})
 }

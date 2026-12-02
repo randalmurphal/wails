@@ -75,8 +75,9 @@ type windowsWebviewWindow struct {
 	// dies again on every rebuild gives up after maxWebviewRecoveryAttempts
 	// rather than respawning WebView2 processes forever.
 	// Main-thread only, like the rest of the webview state.
-	webviewRecoveryAttempts int
-	webviewRecoveryPending  bool
+	webviewRecoveryAttempts  int
+	webviewRecoveryPending   bool
+	rebuildNavFailurePending bool
 	// renderRecovery is the renderer liveness watchdog and the recovery
 	// episode it (or a RENDER_PROCESS_UNRESPONSIVE notification) opens.
 	// Main-thread only. See webview_window_windows_renderwatch.go.
@@ -3019,18 +3020,18 @@ func (w *windowsWebviewWindow) navigationCompleted(
 	if w.renderRecovery.acceptNavigationCompleted(isSuccess, navigationErr, navID, hasNavID) {
 		w.renderNavigationCommitted()
 		w.resetWebviewRecoveryBudget()
-	} else if w.renderRecovery.hasFailedRebuildNavigation() && !w.webviewRecoveryPending && !w.isWindowTearingDown() {
-		// Queue a single deferred check for the failed rebuild navigation.
-		// Charge the recovery attempt only when the callback runs and sees that
-		// the latest rebuild navigation is STILL failed (not superseded by a
-		// newer navigation or already committed), so a superseded failure never
-		// wastes an attempt and a subsequent failure B still reuses this pending
-		// callback instead of being dropped.
+	} else if w.renderRecovery.hasFailedRebuildNavigation() && !w.rebuildNavFailurePending && !w.webviewRecoveryPending && !w.isWindowTearingDown() {
+		// Queue a single deferred check for the failed rebuild navigation using
+		// its own pending flag (separate from webviewRecoveryPending) so a
+		// browser-process exit arriving before this check drains is never
+		// discarded by processFailed. Charge the recovery attempt only when the
+		// callback runs and sees that the latest rebuild navigation is STILL
+		// failed and no browser-exit recovery is already pending.
 		origin := w.chromium
-		w.webviewRecoveryPending = true
+		w.rebuildNavFailurePending = true
 		go InvokeAsync(func() {
-			defer func() { w.webviewRecoveryPending = false }()
-			if w.isWindowTearingDown() || (origin != nil && w.chromium != origin) {
+			defer func() { w.rebuildNavFailurePending = false }()
+			if w.webviewRecoveryPending || w.isWindowTearingDown() || (origin != nil && w.chromium != origin) {
 				return
 			}
 			if !w.renderRecovery.hasFailedRebuildNavigation() {

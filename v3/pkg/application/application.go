@@ -565,9 +565,8 @@ func (a *App) handleError(err error) {
 // if called after [App.Run].
 func (a *App) RegisterService(service Service) {
 	a.runLock.Lock()
-	defer a.runLock.Unlock()
-
 	if a.starting || a.running {
+		a.runLock.Unlock()
 		a.error(
 			"services must be registered before running the application. Service '%s' will not be registered.",
 			getServiceName(service),
@@ -576,6 +575,7 @@ func (a *App) RegisterService(service Service) {
 	}
 
 	a.options.Services = append(a.options.Services, service)
+	a.runLock.Unlock()
 }
 
 func (a *App) handleFatalError(err error) {
@@ -1070,6 +1070,23 @@ func (a *App) isRunning() bool {
 	running := a.running
 	a.runLock.Unlock()
 	return running
+}
+
+// isReadyForWindowInit reports whether native window creation can run without
+// blocking the main thread on startup activation (for example, GTK4 before the
+// GLib activate signal fires).
+func (a *App) isReadyForWindowInit() bool {
+	if a == nil || !a.isRunning() {
+		return false
+	}
+	nativeApp := a.platformImpl()
+	if nativeApp == nil {
+		return false
+	}
+	if gate, ok := nativeApp.(interface{ isActivated() bool }); ok {
+		return gate.isActivated()
+	}
+	return true
 }
 
 func (a *App) runOrDeferToAppRun(r runnable) {

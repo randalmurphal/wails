@@ -522,7 +522,7 @@ func (w *macosWebviewWindow) run() {
 				if options.CSS != "" {
 					runOnMain(func() { w.injectCSS(options.CSS) })
 				}
-				if !options.Hidden {
+				if !w.parent.isHiddenRequested() {
 					w.parent.Show()
 					w.setHasShadow(!options.Mac.DisableShadow)
 					w.setAlwaysOnTop(options.AlwaysOnTop)

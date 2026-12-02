@@ -64,6 +64,15 @@ func (a *linuxApp) markActivated() {
 	})
 }
 
+func (a *linuxApp) isActivated() bool {
+	select {
+	case <-a.activated:
+		return true
+	default:
+		return false
+	}
+}
+
 func (a *linuxApp) waitForActivation() {
 	<-a.activated
 }

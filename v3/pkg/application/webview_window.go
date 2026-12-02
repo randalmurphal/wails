@@ -176,7 +176,14 @@ type WebviewWindow struct {
 	options  WebviewWindowOptions
 	impl     webviewWindowImpl
 	implLock sync.RWMutex
-	id       uint
+	// visibilityLock serializes visibility requests (Show/Hide) against the
+	// one-time startup handoff into impl.run() without holding a lock across
+	// InvokeSync or mutating options.Hidden off the UI thread while impl.run()
+	// reads options.
+	visibilityLock     sync.Mutex
+	runStarted         bool
+	visibilityOverride int8 // 0 = use options.Hidden, 1 = visible, -1 = hidden
+	id                 uint
 
 	// notchWindow is set only by WindowManager.NewNotchWindow. It is kept
 	// outside WebviewWindowOptions so the lower-level constructor cannot create
@@ -515,6 +522,52 @@ var newWebviewWindowImpl = func(w *WebviewWindow) webviewWindowImpl {
 	return newWindowImpl(w)
 }
 
+// setVisibilityRequest records the latest Show (hidden=false) or Hide
+// (hidden=true) intent and reports whether impl initialization has already
+// begun on the UI thread.
+func (w *WebviewWindow) setVisibilityRequest(hidden bool) bool {
+	w.visibilityLock.Lock()
+	if hidden {
+		w.visibilityOverride = -1
+	} else {
+		w.visibilityOverride = 1
+	}
+	started := w.runStarted
+	w.visibilityLock.Unlock()
+	return started
+}
+
+// isHiddenRequested reports the current desired hidden state, safe to call
+// from any goroutine (including async navigation-completion callbacks).
+func (w *WebviewWindow) isHiddenRequested() bool {
+	w.visibilityLock.Lock()
+	defer w.visibilityLock.Unlock()
+	switch w.visibilityOverride {
+	case 1:
+		return false
+	case -1:
+		return true
+	default:
+		return w.options.Hidden
+	}
+}
+
+// applyVisibilityOnUIThread reconciles w.options.Hidden and the native window
+// to the latest requested visibility. Must run on the UI thread.
+func (w *WebviewWindow) applyVisibilityOnUIThread() {
+	impl := w.windowImpl()
+	if impl == nil || w.isDestroyed() {
+		return
+	}
+	hidden := w.isHiddenRequested()
+	w.options.Hidden = hidden
+	if hidden {
+		impl.hide()
+	} else {
+		impl.show()
+	}
+}
+
 func (w *WebviewWindow) Run() {
 	w.runWithVisible(false)
 }
@@ -532,29 +585,59 @@ func (w *WebviewWindow) runWithVisible(forceShow bool) {
 		}
 	}
 
-	// Construct, publish, and run (or show) the platform impl in one
-	// main-thread turn. Serializing on the UI thread eliminates lock
-	// inversions with Show(), keeps macOS RegisterHook outside implLock,
-	// avoids racing w.options.Hidden with native run(), and guarantees
-	// callers never observe an uninitialized impl.
+	// Construct, publish, and run (or reconcile visibility on) the platform impl
+	// in one main-thread turn. Serializing on the UI thread eliminates lock
+	// inversions with Show(), keeps macOS RegisterHook outside implLock, keeps
+	// options.Hidden mutations on the UI thread, and guarantees callers never
+	// observe an uninitialized impl.
 	InvokeSync(func() {
-		if forceShow {
-			w.options.Hidden = false
+		w.visibilityLock.Lock()
+		if forceShow && w.visibilityOverride == 0 {
+			w.visibilityOverride = 1
 		}
-		if impl := w.windowImpl(); impl != nil {
-			if forceShow && !w.isDestroyed() {
-				impl.show()
+		alreadyStarted := w.runStarted
+		if !alreadyStarted {
+			if w.isDestroyed() {
+				w.visibilityLock.Unlock()
+				return
+			}
+			w.runStarted = true
+			switch w.visibilityOverride {
+			case 1:
+				w.options.Hidden = false
+			case -1:
+				w.options.Hidden = true
+			}
+		}
+		initialHidden := w.options.Hidden
+		w.visibilityLock.Unlock()
+
+		if alreadyStarted {
+			if forceShow {
+				w.applyVisibilityOnUIThread()
 			}
 			return
 		}
-		if w.isDestroyed() {
-			return
-		}
+
 		impl := newWebviewWindowImpl(w)
 		w.implLock.Lock()
 		w.impl = impl
 		w.implLock.Unlock()
 		impl.run()
+
+		// Reconcile if a concurrent Show()/Hide() flipped desired visibility
+		// while impl.run() was initializing.
+		if !w.isDestroyed() {
+			finalHidden := w.isHiddenRequested()
+			if finalHidden != initialHidden {
+				w.options.Hidden = finalHidden
+				if finalHidden {
+					impl.hide()
+				} else {
+					impl.show()
+				}
+			}
+		}
 	})
 }
 
@@ -571,36 +654,37 @@ func (w *WebviewWindow) SetAlwaysOnTop(b bool) Window {
 
 // Show shows the window.
 func (w *WebviewWindow) Show() Window {
-	if globalApplication.platformImpl() == nil || !globalApplication.isRunning() {
-		// Before app startup completes (including ServiceStartup on GTK4,
-		// which runs inline before the native loop activates), record the
-		// visibility request so pendingRun creates the window visible after
-		// activation without deadlocking on waitForActivation().
-		w.options.Hidden = false
-		return w
-	}
+	started := w.setVisibilityRequest(false)
 	if w.isDestroyed() {
 		return w
 	}
-	if w.windowImpl() == nil {
+	if !started {
+		if !globalApplication.isReadyForWindowInit() {
+			// Before startup/activation completes (including ServiceStartup and
+			// GTK4 pre-activation error handlers), visibilityOverride is already
+			// recorded for pendingRun without blocking on waitForActivation().
+			return w
+		}
 		w.runWithVisible(true)
 		return w
 	}
-	InvokeSync(func() {
-		w.options.Hidden = false
-		if impl := w.windowImpl(); impl != nil && !w.isDestroyed() {
-			impl.show()
-		}
-	})
+	if globalApplication.platformImpl() == nil {
+		return w
+	}
+	InvokeSync(w.applyVisibilityOnUIThread)
 	return w
 }
 
 // Hide hides the window.
 func (w *WebviewWindow) Hide() Window {
-	w.options.Hidden = true
-	if w.impl != nil {
-		InvokeSync(w.impl.hide)
+	started := w.setVisibilityRequest(true)
+	if w.isDestroyed() || !started {
+		return w
 	}
+	if globalApplication.platformImpl() == nil {
+		return w
+	}
+	InvokeSync(w.applyVisibilityOnUIThread)
 	return w
 }
 

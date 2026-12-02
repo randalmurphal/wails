@@ -1793,7 +1793,7 @@ func (w *macosWebviewWindow) run() {
 				if options.CSS != "" {
 					C.windowInjectCSS(w.nsWindow, C.CString(options.CSS))
 				}
-				if !options.Hidden {
+				if !w.parent.isHiddenRequested() {
 					w.parent.Show()
 				}
 			})

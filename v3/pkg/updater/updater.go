@@ -350,6 +350,13 @@ func (u *Updater) DownloadAndInstall(ctx context.Context) error {
 		return err
 	}
 
+	if err := ctx.Err(); err != nil {
+		_ = os.RemoveAll(tmpDir)
+		u.transition(StateError)
+		u.host.Emit(EventError, ErrorInfo{Stage: StageInstall, Message: err.Error(), Provider: provider.Name()})
+		return err
+	}
+
 	u.mu.Lock()
 	u.resolved = finalPath
 	u.stagingDir = tmpDir
