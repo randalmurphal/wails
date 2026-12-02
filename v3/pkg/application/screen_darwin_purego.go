@@ -174,7 +174,7 @@ func getScreenForWindow(window *macosWebviewWindow) (*Screen, error) {
 		nsScreen := id(uintptr(window.nsWindow)).send("screen")
 		screen = processScreen(nsScreen, screenIsPrimary(nsScreen))
 	})
-	return screen, nil
+	return nativeScreenOrError(screen)
 }
 
 func getScreenForSystray(systray *macosSystemTray) (*Screen, error) {
@@ -187,5 +187,5 @@ func getScreenForSystray(systray *macosSystemTray) (*Screen, error) {
 		nsScreen := window.send("screen")
 		screen = processScreen(nsScreen, screenIsPrimary(nsScreen))
 	})
-	return screen, nil
+	return nativeScreenOrError(screen)
 }

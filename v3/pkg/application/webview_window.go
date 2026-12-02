@@ -176,6 +176,7 @@ type WebviewWindow struct {
 	options  WebviewWindowOptions
 	impl     webviewWindowImpl
 	implLock sync.RWMutex
+	runLock  sync.Mutex
 	id       uint
 
 	// notchWindow is set only by WindowManager.NewNotchWindow. It is kept
@@ -512,12 +513,16 @@ func (w *WebviewWindow) windowImpl() webviewWindowImpl {
 }
 
 func (w *WebviewWindow) Run() {
-	w.implLock.Lock()
-	if w.impl != nil {
-		w.implLock.Unlock()
+	w.runLock.Lock()
+	defer w.runLock.Unlock()
+	if w.windowImpl() != nil {
 		return
 	}
+	// Construct the platform impl outside implLock: platform constructors
+	// (e.g. macOS cgo and purego) synchronously call RegisterHook, which
+	// acquires implLock.RLock() via windowImpl().
 	impl := newWindowImpl(w)
+	w.implLock.Lock()
 	w.impl = impl
 	w.implLock.Unlock()
 

@@ -565,6 +565,17 @@ func (u *Updater) transition(s State) {
 	}
 }
 
+// DiscardStaging removes any downloaded-but-uninstalled update staging
+// directory owned by this Updater. Callers that abandon a downloaded update on
+// shutdown or failed restart can call this to avoid leaving full release
+// payloads beside the installed executable.
+//
+// Once Restart has handed the staging directory to an update helper, this
+// returns ErrRestartPending and leaves the helper's payload untouched.
+func (u *Updater) DiscardStaging() error {
+	return u.discardStaging()
+}
+
 // discardStaging removes any temp directory the previous DownloadAndInstall
 // left behind. Called before a new download begins and on Check when an old
 // pending release becomes stale. The helper process is responsible for

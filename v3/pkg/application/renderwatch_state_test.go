@@ -932,6 +932,12 @@ func TestRecoveryNavigationCorrelationRejectsFailedUnrelatedAndSuperseded(t *tes
 		t.Fatal("accepted unrelated earlier navigation id")
 	}
 
+	// An unreadable NavigationId (hasNavID=false) must NOT fall through while
+	// awaiting a recovery navigation.
+	if h.r.acceptNavigationCompleted(true, nil, 0, false) {
+		t.Fatal("accepted completion with unreadable navigation id during recovery")
+	}
+
 	// Failed completion of navigation 10 marks recoveryNavFailed and is rejected.
 	if h.r.acceptNavigationCompleted(false, nil, 10, true) {
 		t.Fatal("accepted failed navigation")
@@ -939,7 +945,7 @@ func TestRecoveryNavigationCorrelationRejectsFailedUnrelatedAndSuperseded(t *tes
 	if h.r.acceptRecoveryProbe(ep) {
 		t.Fatal("probe remained eligible after tracked recovery navigation failed")
 	}
-	if h.r.recordRecoveryProbeResult(ep, 0, renderPingScript) {
+	if h.r.recordRecoveryProbeResult(ep, 10, 0, renderPingScript) {
 		t.Fatal("probe succeeded after tracked recovery navigation failed")
 	}
 
@@ -972,18 +978,27 @@ func TestRecoveryProbeConfirmsSlowLoadingLiveDocument(t *testing.T) {
 
 	h.r.navigationStarted(42)
 	// Error-page result ("0") or failed HRESULT must not confirm liveness.
-	if h.r.recordRecoveryProbeResult(ep, 0, "0") {
+	if h.r.recordRecoveryProbeResult(ep, 42, 0, "0") {
 		t.Fatal("error-page probe result confirmed recovery")
 	}
-	if h.r.recordRecoveryProbeResult(ep, 0x80004005, renderPingScript) {
+	if h.r.recordRecoveryProbeResult(ep, 42, 0x80004005, renderPingScript) {
 		t.Fatal("failed HRESULT probe confirmed recovery")
 	}
-	// Valid live-document result ("1") confirms recovery for the current episode.
-	if !h.r.recordRecoveryProbeResult(ep, 0, renderPingScript) {
+	// Valid live-document result ("1") confirms recovery for the current episode and navID.
+	if !h.r.recordRecoveryProbeResult(ep, 42, 0, renderPingScript) {
 		t.Fatal("valid live-document probe did not confirm recovery")
 	}
 	// Wrong episode is rejected.
-	if h.r.recordRecoveryProbeResult(ep+1, 0, renderPingScript) {
+	if h.r.recordRecoveryProbeResult(ep+1, 42, 0, renderPingScript) {
 		t.Fatal("mismatched episode confirmed recovery")
+	}
+	// A late probe completion from a superseded navigation (42) must not confirm
+	// a newly started navigation (43).
+	h.r.navigationStarted(43)
+	if h.r.recordRecoveryProbeResult(ep, 42, 0, renderPingScript) {
+		t.Fatal("late probe from superseded navigation 42 confirmed navigation 43")
+	}
+	if !h.r.recordRecoveryProbeResult(ep, 43, 0, renderPingScript) {
+		t.Fatal("probe for current navigation 43 was rejected")
 	}
 }

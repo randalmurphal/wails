@@ -119,3 +119,39 @@ func TestOSLauncherDeliversExactArgvToChildProcess(t *testing.T) {
 	}
 	t.Fatal("relaunched child process did not record its argv within timeout")
 }
+
+func TestDiscardStagingRemovesUnclaimedDirAndPreservesHelperClaim(t *testing.T) {
+	u := New(nil)
+	stageDir := filepath.Join(t.TempDir(), "wails-update-stage")
+	if err := os.MkdirAll(stageDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	payload := filepath.Join(stageDir, "app.bin")
+	if err := os.WriteFile(payload, []byte("payload"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	u.mu.Lock()
+	u.stagingDir = stageDir
+	u.resolved = payload
+	u.restarting = true
+	u.mu.Unlock()
+
+	if err := u.DiscardStaging(); err != ErrRestartPending {
+		t.Fatalf("DiscardStaging during restart = %v, want ErrRestartPending", err)
+	}
+	if _, err := os.Stat(payload); err != nil {
+		t.Fatalf("DiscardStaging removed payload owned by helper: %v", err)
+	}
+
+	u.reclaimStaging(stageDir)
+	if err := u.DiscardStaging(); err != nil {
+		t.Fatalf("DiscardStaging after reclaim = %v, want nil", err)
+	}
+	if _, err := os.Stat(stageDir); !os.IsNotExist(err) {
+		t.Fatalf("staging dir still exists after DiscardStaging: err=%v", err)
+	}
+	if got := u.DownloadedPath(); got != "" {
+		t.Fatalf("DownloadedPath after DiscardStaging = %q, want empty", got)
+	}
+}

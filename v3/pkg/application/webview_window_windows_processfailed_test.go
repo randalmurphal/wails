@@ -402,3 +402,40 @@ func TestNavigationCompletedCallbackGatesRecoveryOnSuccessAndNavID(t *testing.T)
 			w.renderRecovery.active, w.renderRecovery.rebuildInFlight, w.webviewRecoveryAttempts)
 	}
 }
+
+func TestPostRebuildFailedNavigationClearsIndicatorOnBudgetExhaustion(t *testing.T) {
+	previous := globalApplication
+	globalApplication = &App{
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		impl:   &windowsApp{},
+	}
+	t.Cleanup(func() { globalApplication = previous })
+
+	w := newTestMenuWindow(t)
+	w.webviewNavigationCompleted = true
+	w.webviewRecoveryAttempts = maxWebviewRecoveryAttempts
+	w.renderRecovery.start(time.Now())
+	t.Cleanup(func() { w.renderRecovery.stop() })
+	w.renderRecovery.rebuildStarted()
+
+	vtable := new([6]edge.ComProc)
+	vtable[3] = edge.NewComProc(func(_ uintptr, out uintptr) uintptr {
+		*(*int32)(unsafe.Pointer(out)) = 0 // IsSuccess = false
+		return 0
+	})
+	vtable[5] = edge.NewComProc(func(_ uintptr, out uintptr) uintptr {
+		*(*uint64)(unsafe.Pointer(out)) = 99
+		return 0
+	})
+	obj := &struct{ vtbl unsafe.Pointer }{vtbl: unsafe.Pointer(vtable)}
+	args := (*edge.ICoreWebView2NavigationCompletedEventArgs)(unsafe.Pointer(obj))
+
+	w.navigationCompleted(nil, args)
+	select {
+	case <-windowEvents:
+	default:
+	}
+	if w.renderRecovery.rebuildInFlight {
+		t.Fatal("failed post-rebuild navigation with exhausted budget left rebuildInFlight stuck true")
+	}
+}

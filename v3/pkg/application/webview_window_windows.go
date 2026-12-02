@@ -1453,31 +1453,38 @@ func (w *windowsWebviewWindow) show() {
 
 	// Show WebView if navigation has completed
 	if w.webviewNavigationCompleted {
-		w.chromium.Show()
-		w.setWebviewSuspended(false)
+		if !w.isMinimised() {
+			w.chromium.Show()
+			w.setWebviewSuspended(false)
+		}
 		// Cancel timeout since we can show immediately
 		w.cancelVisibilityTimeout()
-	} else {
+	} else if !w.isMinimised() {
 		// Start timeout to show WebView if navigation is delayed (fallback for efficiency mode)
-		if w.visibilityTimeout == nil {
-			w.visibilityTimeoutGen++
-			gen := w.visibilityTimeoutGen
-			chromium := w.chromium
-			w.visibilityTimeout = time.AfterFunc(3*time.Second, func() {
-				// Dispatch back to the Win32/COM UI thread before touching WebView2 or window state.
-				InvokeAsync(func() {
-					if w.visibilityTimeoutGen != gen {
-						return
-					}
-					w.visibilityTimeout = nil
-					if !w.isWindowTearingDown() && w.windowShown && !w.webviewNavigationCompleted && w.chromium != nil && w.chromium == chromium {
-						w.chromium.Show()
-						w.setWebviewSuspended(false)
-					}
-				})
-			})
-		}
+		w.armVisibilityTimeout()
 	}
+}
+
+func (w *windowsWebviewWindow) armVisibilityTimeout() {
+	if w.visibilityTimeout != nil || w.webviewNavigationCompleted {
+		return
+	}
+	w.visibilityTimeoutGen++
+	gen := w.visibilityTimeoutGen
+	chromium := w.chromium
+	w.visibilityTimeout = time.AfterFunc(3*time.Second, func() {
+		// Dispatch back to the Win32/COM UI thread before touching WebView2 or window state.
+		InvokeAsync(func() {
+			if w.visibilityTimeoutGen != gen {
+				return
+			}
+			w.visibilityTimeout = nil
+			if !w.isWindowTearingDown() && w.windowShown && !w.isMinimised() && !w.webviewNavigationCompleted && w.chromium != nil && w.chromium == chromium {
+				w.chromium.Show()
+				w.setWebviewSuspended(false)
+			}
+		})
+	})
 }
 
 func (w *windowsWebviewWindow) cancelVisibilityTimeout() {
@@ -2005,10 +2012,13 @@ func (w *windowsWebviewWindow) WndProc(msg uint32, wparam, lparam uintptr) uintp
 				// logically hidden windows (Hide() called while minimised):
 				// re-showing their controller would resurrect the invisible
 				// input surface ("dead zone") that hiding it avoids.
-				if (w.windowShown || w.showRequested) && w.webviewNavigationCompleted &&
-					w.chromium != nil && w.chromium.GetController() != nil {
-					_ = w.chromium.Show()
-					w.setWebviewSuspended(false)
+				if (w.windowShown || w.showRequested) && w.chromium != nil && w.chromium.GetController() != nil {
+					if w.webviewNavigationCompleted {
+						_ = w.chromium.Show()
+						w.setWebviewSuspended(false)
+					} else {
+						w.armVisibilityTimeout()
+					}
 				}
 				w.parent.emit(events.Windows.WindowUnMinimise)
 			}
@@ -2037,10 +2047,13 @@ func (w *windowsWebviewWindow) WndProc(msg uint32, wparam, lparam uintptr) uintp
 				// logically hidden windows (Hide() called while minimised):
 				// re-showing their controller would resurrect the invisible
 				// input surface ("dead zone") that hiding it avoids.
-				if (w.windowShown || w.showRequested) && w.webviewNavigationCompleted &&
-					w.chromium != nil && w.chromium.GetController() != nil {
-					_ = w.chromium.Show()
-					w.setWebviewSuspended(false)
+				if (w.windowShown || w.showRequested) && w.chromium != nil && w.chromium.GetController() != nil {
+					if w.webviewNavigationCompleted {
+						_ = w.chromium.Show()
+						w.setWebviewSuspended(false)
+					} else {
+						w.armVisibilityTimeout()
+					}
 				}
 				w.parent.emit(events.Windows.WindowUnMinimise)
 			}
@@ -2056,6 +2069,7 @@ func (w *windowsWebviewWindow) WndProc(msg uint32, wparam, lparam uintptr) uintp
 			}
 		case w32.SIZE_MINIMIZED:
 			w.isMinimizing = true
+			w.cancelVisibilityTimeout()
 			w.parent.emit(events.Windows.WindowMinimise)
 			// Under UseVisualHosting (WINDOW_TO_VISUAL) the WebView2 content is a
 			// DirectComposition visual whose input surface keeps hit-testing at the
@@ -3005,6 +3019,34 @@ func (w *windowsWebviewWindow) navigationCompleted(
 	if w.renderRecovery.acceptNavigationCompleted(isSuccess, navigationErr, navID, hasNavID) {
 		w.renderNavigationCommitted()
 		w.resetWebviewRecoveryBudget()
+	} else if w.renderRecovery.rebuildInFlight && !w.renderRecovery.active && !w.webviewRecoveryPending && !w.isWindowTearingDown() {
+		// The replacement controller built by rebuildWebViewWithReason failed
+		// its initial navigation. Retry within maxWebviewRecoveryAttempts or
+		// clear rebuildInFlight on exhaustion so the GDI indicator does not
+		// stay stuck permanently.
+		if w.beginWebviewRecovery() {
+			origin := w.chromium
+			globalApplication.error(
+				"webview2: rebuilt controller navigation failed for window %v; recovery attempt %d of %d",
+				w.parent.id, w.webviewRecoveryAttempts, maxWebviewRecoveryAttempts,
+			)
+			w.webviewRecoveryPending = true
+			go InvokeAsync(func() {
+				defer func() { w.webviewRecoveryPending = false }()
+				if origin != nil && w.chromium != origin {
+					return
+				}
+				w.rebuildWebViewWithReason("rebuilt controller initial navigation failed")
+			})
+		} else {
+			if w.renderRecovery.rebuildFailed() {
+				w.repaintRenderRecoveryIndicator()
+			}
+			globalApplication.error(
+				"webview2: %d consecutive recovery attempts have not restored the webview; giving up, the window will stay blank until the application restarts",
+				maxWebviewRecoveryAttempts,
+			)
+		}
 	}
 
 	// Inject runtime core and window-specific flags together so side-effect
@@ -3063,7 +3105,9 @@ func (w *windowsWebviewWindow) navigationCompleted(
 	// re-asserts IsVisible(true) when the window is actually shown.
 	// showRequested is initialised to !options.Hidden and only show()/hide()
 	// flip it, so these two flags alone identify both cases.
-	if !w.windowShown && !w.showRequested {
+	// Also re-hide if the window was minimized before the first navigation
+	// completed so a minimized visual-hosted controller never resurfaces.
+	if (!w.windowShown && !w.showRequested) || w.isMinimised() {
 		_ = w.chromium.Hide()
 	}
 }
@@ -3521,12 +3565,6 @@ func (w *windowsWebviewWindow) resetWebviewRecoveryBudget() {
 	w.webviewRecoveryAttempts = 0
 }
 
-// shouldResetWebviewRecoveryBudget reports whether a navigation completion
-// represents a successful recovery and can replenish the retry budget.
-func shouldResetWebviewRecoveryBudget(isSuccess bool, err error) bool {
-	return err == nil && isSuccess
-}
-
 // processFailed handles WebView2 process-failure notifications. Without a
 // handler, a dead browser process leaves the controller in a permanent
 // invalid state: every subsequent COM call fails with ERROR_INVALID_STATE
@@ -3581,6 +3619,12 @@ func (w *windowsWebviewWindow) processFailed(sender *edge.ICoreWebView2, args *e
 			w.rebuildWebViewWithReason("browser process exited")
 		}
 	case webviewRecoveryRenavigate:
+		// While a render-recovery episode is already active, that episode owns
+		// renderer recovery and its escalation deadline; do not queue a parallel
+		// re-navigation outside the episode.
+		if w.renderRecovery.active {
+			return
+		}
 		if w.lastNavigatedURL == "" && w.parent.options.HTML == "" {
 			globalApplication.error("webview2: no navigation available for renderer recovery")
 			return

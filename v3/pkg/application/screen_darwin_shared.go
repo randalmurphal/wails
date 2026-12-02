@@ -2,6 +2,19 @@
 
 package application
 
+import "errors"
+
+// nativeScreenOrError validates a freshly converted native NSScreen result.
+// An empty screen (nil or missing display ID, e.g. when no displays are
+// attached) reports an error; any valid attached display returns its fresh
+// DIP geometry directly without requiring an asynchronously-updated cache hit.
+func nativeScreenOrError(screen *Screen) (*Screen, error) {
+	if screen == nil || screen.ID == "" {
+		return nil, errors.New("screen not found")
+	}
+	return screen, nil
+}
+
 func (m *macosApp) getPrimaryScreen() (*Screen, error) {
 	if m.parent.Screen.GetPrimary() == nil {
 		if err := m.processAndCacheScreens(); err != nil {

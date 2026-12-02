@@ -589,20 +589,27 @@ func (r *renderRecoveryState) navigationStarted(navID uint64) {
 	r.recoveryNavFailed = false
 }
 
+// shouldResetWebviewRecoveryBudget reports whether a navigation completion
+// represents a successful recovery and can replenish the retry budget.
+func shouldResetWebviewRecoveryBudget(isSuccess bool, err error) bool {
+	return err == nil && isSuccess
+}
+
 // acceptNavigationCompleted reports whether a NavigationCompleted event proves
 // the expected navigation succeeded and may close recovery / reset the budget.
-// Failed navigations (IsSuccess=false or unreadable) never satisfy recovery,
-// and while awaiting a recovery re-navigation, completions from an earlier or
-// superseded NavigationId are ignored.
+// Failed navigations (IsSuccess=false or unreadable) never satisfy recovery.
+// While awaiting a recovery re-navigation, a readable NavigationId matching
+// recoveryNavID is strictly required; an earlier, superseded, or unreadable
+// NavigationId is rejected.
 func (r *renderRecoveryState) acceptNavigationCompleted(isSuccess bool, navErr error, navID uint64, hasNavID bool) bool {
-	if navErr != nil || !isSuccess {
+	if !shouldResetWebviewRecoveryBudget(isSuccess, navErr) {
 		if r.active && r.awaitingRecoveryNav && hasNavID && r.recoveryNavID != 0 && navID == r.recoveryNavID {
 			r.recoveryNavFailed = true
 		}
 		return false
 	}
-	if r.active && r.awaitingRecoveryNav && hasNavID {
-		if r.recoveryNavID == 0 || navID != r.recoveryNavID {
+	if r.active && r.awaitingRecoveryNav {
+		if !hasNavID || r.recoveryNavID == 0 || navID != r.recoveryNavID {
 			return false
 		}
 	}
@@ -617,9 +624,10 @@ func (r *renderRecoveryState) acceptRecoveryProbe(episode uint64) bool {
 }
 
 // recordRecoveryProbeResult reports whether a recovery liveness probe response
-// proved that the replacement document is alive and running script.
-func (r *renderRecoveryState) recordRecoveryProbeResult(episode uint64, errorCode uintptr, result string) bool {
-	if errorCode != 0 || !isRenderPongResult(result) {
+// dispatched for navID proved that the current replacement document is alive
+// and running script. A late completion from a superseded navigation is rejected.
+func (r *renderRecoveryState) recordRecoveryProbeResult(episode uint64, navID uint64, errorCode uintptr, result string) bool {
+	if errorCode != 0 || !isRenderPongResult(result) || navID == 0 || r.recoveryNavID != navID {
 		return false
 	}
 	return r.acceptRecoveryProbe(episode)

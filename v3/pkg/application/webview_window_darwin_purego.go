@@ -279,9 +279,6 @@ func registerWindowDelegateClass() id {
 				// space and flips Y for the web coordinate system.
 				var x, y int
 				if impl := windowImplForID(wid); impl != nil {
-					if impl.forwardingRegistered.CompareAndSwap(true, false) {
-						unregisterWindowEventForwarding()
-					}
 					if wv := impl.webview(); !wv.isNil() {
 						pt := get[NSPoint](s, "draggingLocation")
 						inView := get[NSPoint](wv, "convertPoint:fromView:", pt, objc.ID(0))

@@ -50,6 +50,64 @@ func TestAllScreensReturnDIPAndPhysicalGeometry(t *testing.T) {
 	}
 }
 
+func TestNativeScreenOrErrorHandlesValidUncachedAndEmptyScreens(t *testing.T) {
+	if _, err := nativeScreenOrError(nil); err == nil {
+		t.Fatal("nil screen returned nil error")
+	}
+	if _, err := nativeScreenOrError(&Screen{}); err == nil {
+		t.Fatal("empty screen returned nil error")
+	}
+	fresh := &Screen{
+		ID:        "999999",
+		Bounds:    Rect{X: 1470, Y: 0, Width: 2560, Height: 1440},
+		WorkArea:  Rect{X: 1470, Y: 25, Width: 2560, Height: 1415},
+		IsPrimary: false,
+	}
+	got, err := nativeScreenOrError(fresh)
+	if err != nil {
+		t.Fatalf("valid uncached screen returned error: %v", err)
+	}
+	if got != fresh {
+		t.Fatalf("got %p, want fresh native DIP screen %p", got, fresh)
+	}
+}
+
+// TestMacosNewWindowImplDoesNotDeadlockWithRunLocking exercises the real macOS
+// constructor path (both cgo and purego) synchronously registering hooks on
+// WebviewWindow during startup without deadlocking on implLock.
+func TestMacosNewWindowImplDoesNotDeadlockWithRunLocking(t *testing.T) {
+	w := &WebviewWindow{
+		eventListeners: make(map[uint][]*WindowEventListener),
+		eventHooks:     make(map[uint][]*WindowEventListener),
+	}
+	impl := newWindowImpl(w)
+	if impl == nil {
+		t.Fatal("newWindowImpl returned nil")
+	}
+	w.implLock.Lock()
+	w.impl = impl
+	w.implLock.Unlock()
+	if w.windowImpl() != impl {
+		t.Fatal("windowImpl did not return published impl")
+	}
+	// Verify Run()'s lock ordering directly: acquiring runLock while calling
+	// newWindowImpl (which calls RegisterHook -> windowImpl -> implLock.RLock)
+	// must complete without self-deadlock.
+	w2 := &WebviewWindow{
+		eventListeners: make(map[uint][]*WindowEventListener),
+		eventHooks:     make(map[uint][]*WindowEventListener),
+	}
+	w2.runLock.Lock()
+	impl2 := newWindowImpl(w2)
+	w2.implLock.Lock()
+	w2.impl = impl2
+	w2.implLock.Unlock()
+	w2.runLock.Unlock()
+	if len(w2.eventHooks) == 0 {
+		t.Fatal("macOS newWindowImpl did not register its navigation hook")
+	}
+}
+
 // TestScreenStringsSurviveAutoreleasePool guards against storing autoreleased
 // UTF8String buffers in the C Screen struct (#5556). getAllScreens runs inside
 // an explicit autorelease pool that drains before the structs reach Go, so the

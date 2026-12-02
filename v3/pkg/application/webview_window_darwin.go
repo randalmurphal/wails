@@ -1342,6 +1342,9 @@ func (w *macosWebviewWindow) windowZoom() {
 
 func (w *macosWebviewWindow) close() {
 	globalApplication.debug("Window close() called - setting unconditionallyClose flag", "windowId", w.parent.id, "title", w.parent.options.Title)
+	if w.forwardingRegistered.CompareAndSwap(true, false) {
+		C.decrementWindowEventForwardingCount()
+	}
 	// Set the unconditionallyClose flag to allow the window to close
 	atomic.StoreUint32(&w.parent.unconditionallyClose, 1)
 	C.windowClose(w.nsWindow)

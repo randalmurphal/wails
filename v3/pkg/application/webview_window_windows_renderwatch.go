@@ -387,11 +387,14 @@ func (w *windowsWebviewWindow) sendRenderRecoveryProbe(episode uint64, origin *e
 	if !w.renderRecovery.acceptRecoveryProbe(episode) {
 		return
 	}
+	// Capture the navigation ID that this probe is proving so a late reply from
+	// a superseded navigation cannot validate a newer document.
+	navID := w.renderRecovery.recoveryNavID
 	_ = origin.EvalWithCompletion(renderRecoveryProbeScript, func(errorCode uintptr, result string) {
 		if w.isWindowTearingDown() || w.chromium != origin {
 			return
 		}
-		if w.renderRecovery.recordRecoveryProbeResult(episode, errorCode, result) {
+		if w.renderRecovery.recordRecoveryProbeResult(episode, navID, errorCode, result) {
 			w.renderNavigationCommitted()
 			w.resetWebviewRecoveryBudget()
 		}
@@ -422,7 +425,7 @@ func (w *windowsWebviewWindow) endRenderRecovery(reason string) {
 // main thread: the deadline can already have been cancelled, or the controller
 // replaced, while this callback was in flight.
 func (w *windowsWebviewWindow) renderRecoveryDeadlineExpired(episode uint64, origin *edge.Chromium) {
-	if w.isWindowTearingDown() || w.webviewRecoveryPending {
+	if w.isWindowTearingDown() {
 		return
 	}
 	if origin != nil && w.chromium != origin {
@@ -431,6 +434,16 @@ func (w *windowsWebviewWindow) renderRecoveryDeadlineExpired(episode uint64, ori
 	if !w.renderRecovery.acceptNavigateDeadline(episode) {
 		globalApplication.debug("webview2: render recovery deadline fired for a closed episode",
 			"window", w.parent.id, "episode", episode)
+		return
+	}
+	if w.webviewRecoveryPending {
+		// Another serialized recovery callback is currently in flight; keep
+		// this episode's escalation deadline alive by re-arming briefly rather
+		// than stranding the episode active with no timer.
+		w.renderRecovery.stopNavigateTimer()
+		w.renderRecovery.navigateTimer = time.AfterFunc(500*time.Millisecond, func() {
+			InvokeAsync(func() { w.renderRecoveryDeadlineExpired(episode, origin) })
+		})
 		return
 	}
 	w.rebuildWebViewWithReason(fmt.Sprintf(
