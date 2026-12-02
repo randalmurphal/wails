@@ -3,6 +3,7 @@
 package application
 
 import (
+	"errors"
 	"time"
 	"unsafe"
 )
@@ -59,6 +60,9 @@ func (w *macosWebviewWindow) snapAssist()                              {}
 func (w *macosWebviewWindow) suspendWebview()                          {}
 func (w *macosWebviewWindow) resumeWebview()                           {}
 func (w *macosWebviewWindow) setMemoryUsageTargetLevel(low bool) error { return nil }
+func (w *macosWebviewWindow) callDevToolsProtocol(_, _ string, _ func(errorCode uintptr, resultJSON string)) error {
+	return errors.New("CallDevToolsProtocol is Windows-only")
+}
 
 func (w *macosWebviewWindow) toggleMenuBar() {}
 

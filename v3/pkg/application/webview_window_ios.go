@@ -16,6 +16,7 @@ void ios_window_set_background_color(void* viewController, unsigned char r, unsi
 */
 import "C"
 import (
+	"errors"
 	"unsafe"
 
 	"github.com/wailsapp/wails/v3/internal/assetserver"
@@ -445,6 +446,10 @@ func (w *iosWebviewWindow) resumeWebview() {
 
 func (w *iosWebviewWindow) setMemoryUsageTargetLevel(_ bool) error {
 	return nil
+}
+
+func (w *iosWebviewWindow) callDevToolsProtocol(_, _ string, _ func(errorCode uintptr, resultJSON string)) error {
+	return errors.New("CallDevToolsProtocol is Windows-only")
 }
 
 func newWindowImpl(parent *WebviewWindow) *iosWebviewWindow {

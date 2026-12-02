@@ -3297,6 +3297,16 @@ func (w *windowsWebviewWindow) setMemoryUsageTargetLevel(low bool) error {
 	return w.chromium.SetMemoryUsageTargetLevel(level)
 }
 
+// callDevToolsProtocol forwards one CDP method call to the webview. Runs
+// on the main thread via the public wrapper; the completion arrives later
+// on the same thread from WebView2's message pump.
+func (w *windowsWebviewWindow) callDevToolsProtocol(method, paramsJSON string, onCompleted func(errorCode uintptr, resultJSON string)) error {
+	if w.chromium == nil {
+		return errors.New("webview not ready")
+	}
+	return w.chromium.CallDevToolsProtocol(method, paramsJSON, onCompleted)
+}
+
 func (w *windowsWebviewWindow) setContentProtection(enabled bool) {
 	// Ensure the option reflects the requested state for future show() calls
 	w.parent.options.ContentProtectionEnabled = enabled

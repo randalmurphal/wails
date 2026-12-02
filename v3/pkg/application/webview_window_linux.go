@@ -3,6 +3,7 @@
 package application
 
 import (
+	"errors"
 	"fmt"
 	"time"
 
@@ -622,7 +623,10 @@ func (w *linuxWebviewWindow) snapAssist()                              {} // No-
 func (w *linuxWebviewWindow) suspendWebview()                          {} // No-op on Linux
 func (w *linuxWebviewWindow) resumeWebview()                           {} // No-op on Linux
 func (w *linuxWebviewWindow) setMemoryUsageTargetLevel(low bool) error { return nil }
-func (w *linuxWebviewWindow) setContentProtection(enabled bool)        {}
+func (w *linuxWebviewWindow) callDevToolsProtocol(_, _ string, _ func(errorCode uintptr, resultJSON string)) error {
+	return errors.New("CallDevToolsProtocol is Windows-only")
+}
+func (w *linuxWebviewWindow) setContentProtection(enabled bool) {}
 func (w *linuxWebviewWindow) setNonClientHitTestRegions([]nonClientHitTestRegion) {
 }
 

@@ -3,6 +3,7 @@
 package edge
 
 import (
+	"errors"
 	"syscall"
 	"unsafe"
 
@@ -64,8 +65,49 @@ func (e *Chromium) CallDevTools(method, params string, done func(string, error))
 	return e.CallDevToolsForSession("", method, params, done)
 }
 
+// CallDevToolsProtocol invokes one Chrome DevTools Protocol method against the
+// root WebView2 target. Empty paramsJSON is normalised to "{}", which WebView2
+// requires. onCompleted, when non-nil, runs on the UI thread with the raw COM
+// HRESULT (0 = S_OK) and result JSON once the browser completes the call.
+func (e *Chromium) CallDevToolsProtocol(method, paramsJSON string, onCompleted func(errorCode uintptr, resultJSON string)) error {
+	if !e.IsReady() || e.webview == nil {
+		return errors.New("webview not ready")
+	}
+	if paramsJSON == "" {
+		paramsJSON = "{}"
+	}
+	m, err := windows.UTF16PtrFromString(method)
+	if err != nil {
+		return err
+	}
+	p, err := windows.UTF16PtrFromString(paramsJSON)
+	if err != nil {
+		return err
+	}
+	callback := combridge.New[devToolsCompletion](devToolsCompletionFunc(func(hr int32, result *uint16) {
+		if e.shuttingDown || onCompleted == nil {
+			return
+		}
+		onCompleted(uintptr(uint32(hr)), windows.UTF16PtrToString(result))
+	}))
+	defer callback.Close()
+	hr, _, _ := e.webview.vtbl.CallDevToolsProtocolMethod.Call(
+		uintptr(unsafe.Pointer(e.webview)),
+		uintptr(unsafe.Pointer(m)),
+		uintptr(unsafe.Pointer(p)),
+		callback.Ref(),
+	)
+	if int32(hr) < 0 {
+		return syscall.Errno(hr)
+	}
+	return nil
+}
+
 // CallDevToolsForSession addresses a worker or frame session attached with Target.setAutoAttach.
 func (e *Chromium) CallDevToolsForSession(session, method, params string, done func(string, error)) error {
+	if e.webview == nil {
+		return errors.New("webview not ready")
+	}
 	m, err := windows.UTF16PtrFromString(method)
 	if err != nil {
 		return err

@@ -3,6 +3,7 @@
 package application
 
 import (
+	"errors"
 	"fmt"
 	"unsafe"
 )
@@ -386,4 +387,8 @@ func (w *androidWebviewWindow) resumeWebview() {
 
 func (w *androidWebviewWindow) setMemoryUsageTargetLevel(_ bool) error {
 	return nil
+}
+
+func (w *androidWebviewWindow) callDevToolsProtocol(_, _ string, _ func(errorCode uintptr, resultJSON string)) error {
+	return errors.New("CallDevToolsProtocol is Windows-only")
 }
