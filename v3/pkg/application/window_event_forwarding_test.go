@@ -1,0 +1,69 @@
+package application
+
+import (
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/wailsapp/wails/v3/pkg/events"
+)
+
+type eventForwardingImpl struct {
+	webviewWindowImpl
+	scripts []string
+}
+
+func (*eventForwardingImpl) on(uint) {}
+
+func (e *eventForwardingImpl) execJS(js string) {
+	e.scripts = append(e.scripts, js)
+}
+
+func TestWindowEventForwardingPreservesNativeCallbacks(t *testing.T) {
+	for _, disabled := range []bool{false, true} {
+		t.Run(map[bool]string{false: "default", true: "disabled"}[disabled], func(t *testing.T) {
+			probe := &threadProbeApp{}
+			probe.onMain.Store(true)
+			prevApp := globalApplication
+			globalApplication = &App{impl: probe}
+			t.Cleanup(func() { globalApplication = prevApp })
+
+			impl := &eventForwardingImpl{}
+			window := &WebviewWindow{
+				options:        WebviewWindowOptions{DisableWindowEventForwarding: disabled},
+				impl:           impl,
+				runtimeLoaded:  true,
+				eventListeners: make(map[uint][]*WindowEventListener),
+				eventHooks:     make(map[uint][]*WindowEventListener),
+			}
+			called := make(chan struct{}, 1)
+			hooked := false
+			window.RegisterHook(events.Common.WindowDidResize, func(*WindowEvent) { hooked = true })
+			window.OnWindowEvent(events.Common.WindowDidResize, func(*WindowEvent) { called <- struct{}{} })
+			window.HandleWindowEvent(uint(events.Common.WindowDidResize))
+			probe.runPending()
+			if !hooked {
+				t.Fatal("native hook did not run")
+			}
+			select {
+			case <-called:
+			case <-time.After(time.Second):
+				t.Fatal("native listener did not run")
+			}
+			want := 1
+			if disabled {
+				want = 0
+			}
+			if len(impl.scripts) != want {
+				t.Fatalf("executed %d scripts, want %d (%v)", len(impl.scripts), want, impl.scripts)
+			}
+			// Explicit event delivery and bootstrap ExecJS remain available.
+			window.DispatchWailsEvent(&CustomEvent{Name: "explicit"})
+			window.ExecJS("bootstrap()")
+			probe.runPending()
+			if len(impl.scripts) != want+2 || !strings.Contains(impl.scripts[want], "explicit") || impl.scripts[want+1] != "bootstrap()" {
+				t.Fatalf("explicit JavaScript delivery changed: %v", impl.scripts)
+			}
+		})
+	}
+}
