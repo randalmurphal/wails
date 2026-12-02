@@ -24,24 +24,31 @@ var (
 	// nsWindowToID maps an NSWindow pointer to its Wails window id. Populated by
 	// the window backend on creation and used by getCurrentWindowID.
 	nsWindowToID sync.Map // uintptr -> uint
-	// appEventListeners records which application event ids have a listener
-	// registered through macosApp.on, mirroring the hasListener table the cgo
-	// backend keeps in pkg/events/events_darwin.go.
+	// appEventListeners records which application and window event ids have a
+	// listener or hook registered, mirroring the cgo hasListener table in
+	// pkg/events/events_darwin.go.
 	appEventListeners sync.Map // uint -> struct{}
+	// windowEventForwardingEnabled is set when any window is created without
+	// DisableWindowEventForwarding, matching the cgo backend's flag.
+	windowEventForwardingEnabled atomic.Bool
 )
 
-// hasAppListener reports whether a listener is registered for the given
-// application event id. It mirrors the cgo backend's hasListeners in
-// pkg/events/events_darwin.go, whose C side stores the registration but
-// currently always returns true; keep the two in step.
+// hasAppListener reports whether a Go listener or hook is registered for the
+// given application event id. Application events are never forwarded to JS.
 func hasAppListener(eventID uint) bool {
-	// The cgo hasListeners() returns true unconditionally today, ignoring its
-	// hasListener table, so the recorded set is not consulted yet. When the cgo
-	// backend starts honouring that table, return this lookup instead:
-	//
-	//	_, ok := appEventListeners.Load(eventID)
-	//	return ok
-	return true
+	_, ok := appEventListeners.Load(eventID)
+	return ok
+}
+
+// hasWindowListener reports whether a window event needs to cross into Go's
+// event loop (either because JS forwarding is enabled or a Go listener/hook
+// is registered for eventID).
+func hasWindowListener(eventID uint) bool {
+	if windowEventForwardingEnabled.Load() {
+		return true
+	}
+	_, ok := appEventListeners.Load(eventID)
+	return ok
 }
 
 func newPlatformApp(app *App) *macosApp {
@@ -484,9 +491,16 @@ func (m *macosApp) run() error {
 		}
 	})
 	m.setupCommonEvents()
+	m.parent.applicationEventListenersLock.RLock()
 	for eventID := range m.parent.applicationEventListeners {
 		m.on(eventID)
 	}
+	m.parent.applicationEventListenersLock.RUnlock()
+	m.parent.applicationEventHooksLock.RLock()
+	for eventID := range m.parent.applicationEventHooks {
+		m.on(eventID)
+	}
+	m.parent.applicationEventHooksLock.RUnlock()
 	app := class("NSApplication").send("sharedApplication")
 	app.send("run")
 	// cgo parity after [NSApp run] returns: release the delegate and abort
@@ -543,6 +557,9 @@ func startCustomProtocolHandler() {
 // ---------------------------------------------------------------------------
 
 func processWindowEvent(windowID uint, eventID uint) {
+	if eventID != uint(events.Mac.WindowShouldClose) && !hasWindowListener(eventID) {
+		return
+	}
 	windowEvents <- &windowEvent{WindowID: windowID, EventID: eventID}
 }
 

@@ -548,11 +548,6 @@ BOOL dispatchKeyEquivalent(NSEvent* event, NSWindow* window) {
     self.leftMouseEvent = nil;
 }
 - (void)webView:(nonnull WKWebView *)webView startURLSchemeTask:(nonnull id<WKURLSchemeTask>)urlSchemeTask {
-    NSURL *url = urlSchemeTask.request.URL;
-    fflush(stdout);
-    if ([url.path hasSuffix:@".css"] || [url.path containsString:@"style"]) {
-        fflush(stdout);
-    }
     processURLRequest(self.windowId, urlSchemeTask);
 }
 - (void)webView:(nonnull WKWebView *)webView stopURLSchemeTask:(nonnull id<WKURLSchemeTask>)urlSchemeTask {

@@ -449,9 +449,19 @@ func newWindowImpl(parent *WebviewWindow) *macosWebviewWindow {
 }
 
 func (w *macosWebviewWindow) run() {
+	if !w.parent.options.DisableWindowEventForwarding {
+		windowEventForwardingEnabled.Store(true)
+	}
+	w.parent.eventListenersLock.RLock()
 	for eventId := range w.parent.eventListeners {
 		w.on(eventId)
 	}
+	w.parent.eventListenersLock.RUnlock()
+	w.parent.eventHooksLock.RLock()
+	for eventId := range w.parent.eventHooks {
+		w.on(eventId)
+	}
+	w.parent.eventHooksLock.RUnlock()
 	globalApplication.dispatchOnMainThread(func() {
 		options := w.parent.options
 		w.createWindow(options)
@@ -558,6 +568,7 @@ func (w *macosWebviewWindow) applyMacOptions(options WebviewWindowOptions) {
 	case MacBackdropLiquidGlass:
 		w.applyLiquidGlass()
 	case MacBackdropNormal:
+		w.win().send("setOpaque:", macWindowShouldBeOpaque(options, w.parent.notchWindow != nil))
 	}
 
 	level := macOptions.WindowLevel
@@ -1257,10 +1268,14 @@ func (w *macosWebviewWindow) setAlwaysOnTop(alwaysOnTop bool) {
 }
 
 func (w *macosWebviewWindow) setBackgroundColour(colour RGBA) {
+	opts := w.parent.options
+	opts.BackgroundColour = colour
+	opaque := macWindowShouldBeOpaque(opts, w.parent.notchWindow != nil)
 	runOnMain(func() {
 		c := class("NSColor").send("colorWithRed:green:blue:alpha:",
 			CGFloat(colour.Red)/255, CGFloat(colour.Green)/255, CGFloat(colour.Blue)/255, CGFloat(colour.Alpha)/255)
 		w.win().send("setBackgroundColor:", c)
+		w.win().send("setOpaque:", opaque)
 	})
 }
 
@@ -1310,7 +1325,9 @@ func (w *macosWebviewWindow) zoom() {
 
 func (w *macosWebviewWindow) nativeWindow() unsafe.Pointer { return w.nsWindow }
 
-func (w *macosWebviewWindow) on(eventID uint) { /* hasListeners() is always true */ }
+func (w *macosWebviewWindow) on(eventID uint) {
+	appEventListeners.Store(eventID, struct{}{})
+}
 
 // Standard edit actions dispatched through the responder chain.
 func (w *macosWebviewWindow) sendAction(sel string) {

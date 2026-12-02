@@ -21,6 +21,8 @@ func (w *closeTestWindowImpl) close() {
 	w.closes.Add(1)
 }
 
+func (*closeTestWindowImpl) on(uint) {}
+
 func newCloseTestWindow(t *testing.T) (*WebviewWindow, *closeTestWindowImpl) {
 	t.Helper()
 

@@ -1072,11 +1072,14 @@ func (w *WebviewWindow) RegisterHook(
 ) func() {
 	eventID := uint(eventType)
 	w.eventHooksLock.Lock()
-	defer w.eventHooksLock.Unlock()
 	windowEventHook := &WindowEventListener{
 		callback: callback,
 	}
 	w.eventHooks[eventID] = append(w.eventHooks[eventID], windowEventHook)
+	w.eventHooksLock.Unlock()
+	if w.impl != nil {
+		w.impl.on(eventID)
+	}
 
 	return func() {
 		w.eventHooksLock.Lock()

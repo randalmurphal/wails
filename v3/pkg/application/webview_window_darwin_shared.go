@@ -85,3 +85,21 @@ func (w *macosWebviewWindow) setZoom(zoom float64) {
 	}
 	w.setNativeZoom(zoom)
 }
+
+// macWindowShouldBeOpaque reports whether an NSWindow can use WindowServer's
+// opaque compositing fast path instead of alpha-blending behind the window on
+// every frame. Any non-normal backdrop, frameless window (which may mask
+// corners), notch window, non-solid background type, or non-opaque colour
+// keeps setOpaque:NO.
+func macWindowShouldBeOpaque(options WebviewWindowOptions, isNotch bool) bool {
+	if isNotch || options.Frameless {
+		return false
+	}
+	if options.BackgroundType != BackgroundTypeSolid {
+		return false
+	}
+	if options.Mac.Backdrop != MacBackdropNormal {
+		return false
+	}
+	return options.BackgroundColour.Alpha == 255
+}

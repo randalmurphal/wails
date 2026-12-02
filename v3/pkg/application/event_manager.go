@@ -82,16 +82,14 @@ func (em *EventManager) Reset() {
 func (em *EventManager) OnApplicationEvent(eventType events.ApplicationEventType, callback func(event *ApplicationEvent)) func() {
 	eventID := uint(eventType)
 	em.app.applicationEventListenersLock.Lock()
-	defer em.app.applicationEventListenersLock.Unlock()
 	listener := &EventListener{
 		callback: callback,
 	}
 	em.app.applicationEventListeners[eventID] = append(em.app.applicationEventListeners[eventID], listener)
-	if em.app.impl != nil {
-		go func() {
-			defer handlePanic()
-			em.app.impl.on(eventID)
-		}()
+	impl := em.app.impl
+	em.app.applicationEventListenersLock.Unlock()
+	if impl != nil {
+		impl.on(eventID)
 	}
 
 	return func() {
@@ -109,11 +107,15 @@ func (em *EventManager) OnApplicationEvent(eventType events.ApplicationEventType
 func (em *EventManager) RegisterApplicationEventHook(eventType events.ApplicationEventType, callback func(event *ApplicationEvent)) func() {
 	eventID := uint(eventType)
 	em.app.applicationEventHooksLock.Lock()
-	defer em.app.applicationEventHooksLock.Unlock()
 	thisHook := &eventHook{
 		callback: callback,
 	}
 	em.app.applicationEventHooks[eventID] = append(em.app.applicationEventHooks[eventID], thisHook)
+	impl := em.app.impl
+	em.app.applicationEventHooksLock.Unlock()
+	if impl != nil {
+		impl.on(eventID)
+	}
 
 	return func() {
 		em.app.applicationEventHooksLock.Lock()

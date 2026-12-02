@@ -339,10 +339,17 @@ func (m *macosApp) run() error {
 		},
 	)
 	m.setupCommonEvents()
-	// setup event listeners
+	// setup event listeners and hooks registered before Run()
+	m.parent.applicationEventListenersLock.RLock()
 	for eventID := range m.parent.applicationEventListeners {
 		m.on(eventID)
 	}
+	m.parent.applicationEventListenersLock.RUnlock()
+	m.parent.applicationEventHooksLock.RLock()
+	for eventID := range m.parent.applicationEventHooks {
+		m.on(eventID)
+	}
+	m.parent.applicationEventHooksLock.RUnlock()
 	C.run()
 	return nil
 }

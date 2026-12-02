@@ -37,6 +37,7 @@ struct PanelPreferences {
 };
 
 extern void registerListener(unsigned int event);
+extern void setWindowEventForwardingEnabled(bool enabled);
 
 static NSWindow* nativeWindow(void* window) {
 	return (NSWindow*)window;
@@ -315,6 +316,11 @@ void setInvisibleTitleBarHeight(void* window, unsigned int height) {
 void windowSetTransparent(void* nsWindow) {
 	[nativeWindow(nsWindow) setOpaque:NO];
 	[nativeWindow(nsWindow) setBackgroundColor:[NSColor clearColor]];
+}
+
+// Toggle NSWindow opacity so normal solid windows use WindowServer's opaque compositing path.
+void windowSetOpaque(void* nsWindow, bool opaque) {
+	[nativeWindow(nsWindow) setOpaque:opaque ? YES : NO];
 }
 
 void windowSetInvisibleTitleBar(void* nsWindow, unsigned int height) {
@@ -1320,7 +1326,7 @@ func platformTitlebarDoubleClickPreference() string {
 }
 
 func (w *macosWebviewWindow) on(eventID uint) {
-	//C.registerListener(C.uint(eventID))
+	C.registerListener(C.uint(eventID))
 }
 
 func (w *macosWebviewWindow) zoom() {
@@ -1621,9 +1627,19 @@ func (w *macosWebviewWindow) getPanelPreferences() C.struct_PanelPreferences {
 }
 
 func (w *macosWebviewWindow) run() {
+	if !w.parent.options.DisableWindowEventForwarding {
+		C.setWindowEventForwardingEnabled(C.bool(true))
+	}
+	w.parent.eventListenersLock.RLock()
 	for eventId := range w.parent.eventListeners {
 		w.on(eventId)
 	}
+	w.parent.eventListenersLock.RUnlock()
+	w.parent.eventHooksLock.RLock()
+	for eventId := range w.parent.eventHooks {
+		w.on(eventId)
+	}
+	w.parent.eventHooksLock.RUnlock()
 	globalApplication.dispatchOnMainThread(func() {
 		options := w.parent.options
 		macOptions := options.Mac
@@ -1685,6 +1701,7 @@ func (w *macosWebviewWindow) run() {
 		case MacBackdropLiquidGlass:
 			w.applyLiquidGlass()
 		case MacBackdropNormal:
+			C.windowSetOpaque(w.nsWindow, C.bool(macWindowShouldBeOpaque(options, w.parent.notchWindow != nil)))
 		}
 
 		w.setWindowLevel(effectiveMacWindowLevel(options))
@@ -1788,8 +1805,10 @@ func (w *macosWebviewWindow) nativeWindow() unsafe.Pointer {
 }
 
 func (w *macosWebviewWindow) setBackgroundColour(colour RGBA) {
-
 	C.windowSetBackgroundColour(w.nsWindow, C.int(colour.Red), C.int(colour.Green), C.int(colour.Blue), C.int(colour.Alpha))
+	opts := w.parent.options
+	opts.BackgroundColour = colour
+	C.windowSetOpaque(w.nsWindow, C.bool(macWindowShouldBeOpaque(opts, w.parent.notchWindow != nil)))
 }
 
 func (w *macosWebviewWindow) applyLiquidGlass() {
@@ -1909,6 +1928,7 @@ func (w *macosWebviewWindow) destroy() {
 func (w *macosWebviewWindow) setHTML(html string) {
 	// Convert HTML to C string
 	cHTML := C.CString(html)
+	defer C.free(unsafe.Pointer(cHTML))
 	// Render HTML
 	C.windowRenderHTML(w.nsWindow, cHTML)
 }

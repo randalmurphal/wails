@@ -68,19 +68,23 @@ func TestWindowEventForwardingPreservesNativeCallbacks(t *testing.T) {
 	}
 }
 
-func drainWindowEvents() {
-	for {
-		select {
-		case <-windowEvents:
-		default:
-			return
+func TestEmitSkipsDeadLetterWindowEventsWhenForwardingDisabled(t *testing.T) {
+	// Isolate windowEvents from any background consumer goroutine started by
+	// earlier tests (e.g., server-mode app.Run tests in the same package binary).
+	ch := make(chan *windowEvent, 5)
+	prev := windowEvents
+	windowEvents = ch
+	t.Cleanup(func() { windowEvents = prev })
+
+	drain := func() {
+		for {
+			select {
+			case <-ch:
+			default:
+				return
+			}
 		}
 	}
-}
-
-func TestEmitSkipsDeadLetterWindowEventsWhenForwardingDisabled(t *testing.T) {
-	drainWindowEvents()
-	t.Cleanup(drainWindowEvents)
 
 	w := &WebviewWindow{
 		id:             42,
@@ -91,41 +95,41 @@ func TestEmitSkipsDeadLetterWindowEventsWhenForwardingDisabled(t *testing.T) {
 
 	// Emitting an event with no hooks, no listeners, and JS forwarding disabled
 	// must not block or push onto windowEvents (even past its 5-slot buffer).
-	for i := 0; i < cap(windowEvents)+10; i++ {
+	for i := 0; i < cap(ch)+10; i++ {
 		w.emit(events.Windows.WindowPaint)
 	}
-	if got := len(windowEvents); got != 0 {
+	if got := len(ch); got != 0 {
 		t.Fatalf("queued %d dead-letter events, want 0", got)
 	}
 
 	// Registering a native listener enables emission for that event only.
 	cancelListener := w.OnWindowEvent(events.Windows.WindowPaint, func(*WindowEvent) {})
 	w.emit(events.Windows.WindowPaint)
-	if got := len(windowEvents); got != 1 {
+	if got := len(ch); got != 1 {
 		t.Fatalf("queued %d events with listener, want 1", got)
 	}
-	drainWindowEvents()
+	drain()
 	cancelListener()
 
 	// After unsubscribing, dead-letter events are skipped again.
 	w.emit(events.Windows.WindowPaint)
-	if got := len(windowEvents); got != 0 {
+	if got := len(ch); got != 0 {
 		t.Fatalf("queued %d events after unsubscribe, want 0", got)
 	}
 
 	// Registering a native hook also enables emission.
 	cancelHook := w.RegisterHook(events.Windows.WindowPaint, func(*WindowEvent) {})
 	w.emit(events.Windows.WindowPaint)
-	if got := len(windowEvents); got != 1 {
+	if got := len(ch); got != 1 {
 		t.Fatalf("queued %d events with hook, want 1", got)
 	}
-	drainWindowEvents()
+	drain()
 	cancelHook()
 
 	// When JS forwarding is enabled (default), events are always emitted.
 	w.options.DisableWindowEventForwarding = false
 	w.emit(events.Windows.WindowPaint)
-	if got := len(windowEvents); got != 1 {
+	if got := len(ch); got != 1 {
 		t.Fatalf("queued %d events with forwarding enabled, want 1", got)
 	}
 }
