@@ -621,9 +621,16 @@ func (w *macosWebviewWindow) createWindow(options WebviewWindowOptions) {
 		height = 600
 	}
 
+	// Width and height are public window bounds, not content-view dimensions.
+	// Convert the requested outer frame to its content rect before creating
+	// NSWindow so titled windows do not grow by one title bar per restore.
+	contentRect := get[NSRect](class("NSWindow"), "contentRectForFrameRect:styleMask:",
+		rect(0, 0, CGFloat(width), CGFloat(height)), uint(styleMask))
 	win := windowClass.send("alloc").send("initWithContentRect:styleMask:backing:defer:",
-		rect(0, 0, CGFloat(width-1), CGFloat(height-1)), uint(styleMask), uint(backingBuffered), false)
+		contentRect, uint(styleMask), uint(backingBuffered), false)
 	w.nsWindow = unsafe.Pointer(win.ptr())
+	contentW := contentRect.Size.Width
+	contentH := contentRect.Size.Height
 
 	// cgo's WebviewWindow initWithContentRect: override applies these to every
 	// window (transparent/frameless rendering + drag-by-background).
@@ -650,7 +657,7 @@ func (w *macosWebviewWindow) createWindow(options WebviewWindowOptions) {
 	windowImplCache.Store(w.parent.id, w)
 
 	// Content view (owned by the window after setContentView:).
-	view := class("NSView").send("alloc").send("initWithFrame:", rect(0, 0, CGFloat(width-1), CGFloat(height-1)))
+	view := class("NSView").send("alloc").send("initWithFrame:", rect(0, 0, contentW, contentH))
 	const autoWidth, autoHeight = 1 << 1, 1 << 4
 	view.send("setAutoresizingMask:", uint(autoWidth|autoHeight))
 	applyContentLayer(view, macCreationContentLayer(options.Frameless, cornerSquare, options.Mac.CornerRadius), options.Mac.CornerRadius)
@@ -686,7 +693,7 @@ func (w *macosWebviewWindow) createWindow(options WebviewWindowOptions) {
 	ucc.send("release")
 
 	webView := class("WKWebView").send("alloc").send("initWithFrame:configuration:",
-		rect(0, 0, CGFloat(width), CGFloat(height)), config)
+		rect(0, 0, contentW, contentH), config)
 	w.wkWebView = unsafe.Pointer(webView.ptr())
 	view.send("addSubview:", webView)
 	webView.send("setNavigationDelegate:", del)

@@ -66,7 +66,21 @@ static NSWindow<WailsWebviewWindow>* createNativeWindow(int width, int height, b
 		bool squareCorners, double cornerRadius, bool isPanel, struct PanelPreferences panelPreferences,
 		bool isNotchWindow) {
 	NSWindowStyleMask styleMask = windowStyleMask(frameless, squareCorners, cornerRadius);
-	NSRect contentRect = NSMakeRect(0, 0, width-1, height-1);
+	if (isPanel) {
+		if (panelPreferences.NonActivating) {
+			styleMask |= NSWindowStyleMaskNonactivatingPanel;
+		}
+		if (panelPreferences.UtilityWindow) {
+			styleMask |= NSWindowStyleMaskUtilityWindow;
+		}
+	}
+	// Width and height are public window bounds, not content-view dimensions.
+	// Match windowSetSize by converting the requested outer frame to the
+	// corresponding content rect before constructing NSWindow. Passing the
+	// frame dimensions directly to initWithContentRect makes titled windows one
+	// title bar taller every time persisted bounds are restored.
+	NSRect requestedFrame = NSMakeRect(0, 0, width, height);
+	NSRect contentRect = [NSWindow contentRectForFrameRect:requestedFrame styleMask:styleMask];
 	if (!isPanel) {
 		return [[WebviewWindow alloc] initWithContentRect:contentRect
 			styleMask:styleMask
@@ -74,12 +88,6 @@ static NSWindow<WailsWebviewWindow>* createNativeWindow(int width, int height, b
 			defer:NO];
 	}
 
-	if (panelPreferences.NonActivating) {
-		styleMask |= NSWindowStyleMaskNonactivatingPanel;
-	}
-	if (panelPreferences.UtilityWindow) {
-		styleMask |= NSWindowStyleMaskUtilityWindow;
-	}
 	WebviewPanel* panel;
 	if (isNotchWindow) {
 		panel = [[WebviewNotchWindow alloc] initWithContentRect:contentRect
@@ -118,8 +126,10 @@ void* windowNew(unsigned int id, int width, int height, bool fraudulentWebsiteWa
 	[window setDelegate:delegate];
 	delegate.windowId = id;
 
+	NSSize contentSize = [window contentRectForFrameRect:[window frame]].size;
+
 	// Add NSView to window
-	NSView* view = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, width-1, height-1)];
+	NSView* view = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, contentSize.width, contentSize.height)];
 	[view autorelease];
 
 	[view setAutoresizingMask:NSViewWidthSizable | NSViewHeightSizable];
@@ -135,7 +145,7 @@ void* windowNew(unsigned int id, int width, int height, bool fraudulentWebsiteWa
 	}
 
 	// Embed wkwebview in window
-	NSRect frame = NSMakeRect(0, 0, width, height);
+	NSRect frame = NSMakeRect(0, 0, contentSize.width, contentSize.height);
 	WKWebViewConfiguration* config = [[WKWebViewConfiguration alloc] init];
 	[config autorelease];
 
@@ -213,7 +223,7 @@ void* windowNew(unsigned int id, int width, int height, bool fraudulentWebsiteWa
 	[webView setAutoresizingMask:NSViewWidthSizable | NSViewHeightSizable];
 
 	if( enableDragAndDrop ) {
-		WebviewDrag* dragView = [[WebviewDrag alloc] initWithFrame:NSMakeRect(0, 0, width-1, height-1)];
+		WebviewDrag* dragView = [[WebviewDrag alloc] initWithFrame:NSMakeRect(0, 0, contentSize.width, contentSize.height)];
 		[dragView autorelease];
 
 		// The mask must be on the drag view itself: it was previously set on

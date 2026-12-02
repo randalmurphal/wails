@@ -276,7 +276,7 @@ func allScreens() []*Screen {
 
 func getScreenForWindow(window *macosWebviewWindow) (*Screen, error) {
 	cScreen := C.getScreenForWindow(window.nsWindow)
-	return cScreenToScreen(cScreen), nil
+	return cachedScreenForNativeScreen(globalApplication.Screen, cScreenToScreen(cScreen))
 }
 
 func getScreenForSystray(systray *macosSystemTray) (*Screen, error) {
@@ -284,5 +284,5 @@ func getScreenForSystray(systray *macosSystemTray) (*Screen, error) {
 	// https://stackoverflow.com/a/5875019/4188138
 	window := C.getWindowForSystray(systray.nsStatusItem)
 	cScreen := C.getScreenForWindow(window)
-	return cScreenToScreen(cScreen), nil
+	return cachedScreenForNativeScreen(globalApplication.Screen, cScreenToScreen(cScreen))
 }
