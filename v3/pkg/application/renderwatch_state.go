@@ -580,13 +580,28 @@ func (r *renderRecoveryState) expectRecoveryNavigation() {
 }
 
 // navigationStarted tracks the latest NavigationId started during an active
-// recovery re-navigation so earlier or superseded navigations cannot satisfy it.
+// recovery re-navigation or a post-rebuild boot navigation so earlier or
+// superseded navigations cannot trigger or satisfy recovery.
 func (r *renderRecoveryState) navigationStarted(navID uint64) {
-	if !r.active || !r.awaitingRecoveryNav || navID == 0 {
+	if navID == 0 || !((r.active && r.awaitingRecoveryNav) || r.rebuildInFlight) {
 		return
 	}
 	r.recoveryNavID = navID
 	r.recoveryNavFailed = false
+}
+
+// isCurrentRebuildNavigationFailure reports whether a failed
+// NavigationCompleted event belongs to the replacement controller's current
+// boot navigation (not an earlier navigation superseded by a newer
+// NavigationStarting).
+func (r *renderRecoveryState) isCurrentRebuildNavigationFailure(navID uint64, hasNavID bool) bool {
+	if !r.rebuildInFlight || r.active {
+		return false
+	}
+	if hasNavID && r.recoveryNavID != 0 && navID != r.recoveryNavID {
+		return false
+	}
+	return true
 }
 
 // shouldResetWebviewRecoveryBudget reports whether a navigation completion
@@ -653,6 +668,8 @@ func (r *renderRecoveryState) navigationCommitted(now time.Time) bool {
 // reports whether that is a change (the host paints its indicator on the
 // transition).
 func (r *renderRecoveryState) rebuildStarted() bool {
+	r.recoveryNavID = 0
+	r.recoveryNavFailed = false
 	if r.rebuildInFlight {
 		return false
 	}

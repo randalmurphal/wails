@@ -4,7 +4,9 @@ package application
 
 import (
 	"strconv"
+	"sync/atomic"
 	"testing"
+	"time"
 	"unicode/utf8"
 )
 
@@ -72,39 +74,90 @@ func TestNativeScreenOrErrorHandlesValidUncachedAndEmptyScreens(t *testing.T) {
 	}
 }
 
-// TestMacosNewWindowImplDoesNotDeadlockWithRunLocking exercises the real macOS
-// constructor path (both cgo and purego) synchronously registering hooks on
-// WebviewWindow during startup without deadlocking on implLock.
-func TestMacosNewWindowImplDoesNotDeadlockWithRunLocking(t *testing.T) {
+type darwinRunSpyImpl struct {
+	webviewWindowImpl
+	runs  atomic.Int32
+	shows atomic.Int32
+}
+
+func (s *darwinRunSpyImpl) run()    { s.runs.Add(1) }
+func (s *darwinRunSpyImpl) show()   { s.shows.Add(1) }
+func (s *darwinRunSpyImpl) on(uint) {}
+
+// TestMacosRunAndConcurrentShowDoNotDeadlock exercises the real WebviewWindow.Run
+// and Show paths on macOS (both cgo and purego), including synchronous
+// RegisterHook inside the real newWindowImpl AND an overlapping Show() ->
+// InvokeSync(w.Run) executing on the UI thread before impl.run drains.
+func TestMacosRunAndConcurrentShowDoNotDeadlock(t *testing.T) {
+	probe := &threadProbeApp{}
+	prevApp := globalApplication
+	globalApplication = &App{impl: probe}
+	t.Cleanup(func() { globalApplication = prevApp })
+
+	var spy *darwinRunSpyImpl
+	prevFactory := newWebviewWindowImpl
+	newWebviewWindowImpl = func(w *WebviewWindow) webviewWindowImpl {
+		// Run the real macOS constructor so its synchronous RegisterHook runs
+		// under the exact same locking as production, then wrap run/show so no
+		// live NSApplication loop is required in unit tests.
+		realImpl := newWindowImpl(w)
+		spy = &darwinRunSpyImpl{webviewWindowImpl: realImpl}
+		return spy
+	}
+	t.Cleanup(func() { newWebviewWindowImpl = prevFactory })
+
 	w := &WebviewWindow{
 		eventListeners: make(map[uint][]*WindowEventListener),
 		eventHooks:     make(map[uint][]*WindowEventListener),
 	}
-	impl := newWindowImpl(w)
-	if impl == nil {
-		t.Fatal("newWindowImpl returned nil")
+
+	// Start Run() off the main thread. It queues construction + impl.run onto
+	// the UI thread and waits for the UI queue to drain.
+	runDone := make(chan struct{})
+	go func() {
+		w.Run()
+		close(runDone)
+	}()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		probe.mu.Lock()
+		queued := len(probe.pending)
+		probe.mu.Unlock()
+		if queued > 0 {
+			break
+		}
+		time.Sleep(time.Millisecond)
 	}
-	w.implLock.Lock()
-	w.impl = impl
-	w.implLock.Unlock()
-	if w.windowImpl() != impl {
-		t.Fatal("windowImpl did not return published impl")
+	// Before the UI turn runs, w.impl must not be published yet so Show()
+	// cannot invoke impl.show() on an uninitialized native window.
+	if w.windowImpl() != nil {
+		t.Fatal("Run published impl before UI-thread initialization")
 	}
-	// Verify Run()'s lock ordering directly: acquiring runLock while calling
-	// newWindowImpl (which calls RegisterHook -> windowImpl -> implLock.RLock)
-	// must complete without self-deadlock.
-	w2 := &WebviewWindow{
-		eventListeners: make(map[uint][]*WindowEventListener),
-		eventHooks:     make(map[uint][]*WindowEventListener),
+
+	// Simulate Show() running on the UI thread ahead of the queued Run() turn:
+	// it must construct the real macOS impl (including synchronous RegisterHook),
+	// publish w.impl, and run impl.run() once without deadlocking, and the
+	// already-queued Run() turn must then observe w.impl != nil and no-op.
+	probe.onMain.Store(true)
+	w.Show()
+	if w.windowImpl() == nil {
+		t.Fatal("Show on UI thread did not initialize impl")
 	}
-	w2.runLock.Lock()
-	impl2 := newWindowImpl(w2)
-	w2.implLock.Lock()
-	w2.impl = impl2
-	w2.implLock.Unlock()
-	w2.runLock.Unlock()
-	if len(w2.eventHooks) == 0 {
+	if len(w.eventHooks) == 0 {
 		t.Fatal("macOS newWindowImpl did not register its navigation hook")
+	}
+	// A second Show now takes the initialized impl.show() path.
+	w.Show()
+	probe.runPending()
+
+	select {
+	case <-runDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Run did not complete after draining UI queue")
+	}
+	if spy.runs.Load() != 1 || spy.shows.Load() != 1 {
+		t.Fatalf("runs=%d shows=%d, want 1 and 1", spy.runs.Load(), spy.shows.Load())
 	}
 }
 

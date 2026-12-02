@@ -3019,10 +3019,10 @@ func (w *windowsWebviewWindow) navigationCompleted(
 	if w.renderRecovery.acceptNavigationCompleted(isSuccess, navigationErr, navID, hasNavID) {
 		w.renderNavigationCommitted()
 		w.resetWebviewRecoveryBudget()
-	} else if w.renderRecovery.rebuildInFlight && !w.renderRecovery.active && !w.webviewRecoveryPending && !w.isWindowTearingDown() {
+	} else if w.renderRecovery.isCurrentRebuildNavigationFailure(navID, hasNavID) && !w.webviewRecoveryPending && !w.isWindowTearingDown() {
 		// The replacement controller built by rebuildWebViewWithReason failed
-		// its initial navigation. Retry within maxWebviewRecoveryAttempts or
-		// clear rebuildInFlight on exhaustion so the GDI indicator does not
+		// its current initial navigation. Retry within maxWebviewRecoveryAttempts
+		// or clear rebuildInFlight on exhaustion so the GDI indicator does not
 		// stay stuck permanently.
 		if w.beginWebviewRecovery() {
 			origin := w.chromium
@@ -3033,7 +3033,10 @@ func (w *windowsWebviewWindow) navigationCompleted(
 			w.webviewRecoveryPending = true
 			go InvokeAsync(func() {
 				defer func() { w.webviewRecoveryPending = false }()
-				if origin != nil && w.chromium != origin {
+				// Recheck that this navigation is still the active rebuild
+				// failure in case a superseding navigation started or succeeded
+				// before this queued callback ran.
+				if !w.renderRecovery.isCurrentRebuildNavigationFailure(navID, hasNavID) || (origin != nil && w.chromium != origin) {
 					return
 				}
 				w.rebuildWebViewWithReason("rebuilt controller initial navigation failed")
@@ -3071,6 +3074,14 @@ func (w *windowsWebviewWindow) navigationCompleted(
 
 	// Cancel any pending visibility timeout since navigation completed
 	w.cancelVisibilityTimeout()
+
+	if w.isMinimised() {
+		// Skip the first-paint Hide/Show nudge while minimized: calling
+		// chromium.Show() auto-resumes a suspended WebView2 (WebView2 IDL:
+		// ICoreWebView2_3::TrySuspend), and Hide() does not re-suspend it.
+		// SIZE_RESTORED / SIZE_MAXIMIZED shows the controller on un-minimise.
+		return
+	}
 
 	wasFocused := w.isFocused()
 	// Hack to make it visible: https://github.com/MicrosoftEdge/WebView2Feedback/issues/1077#issuecomment-825375026

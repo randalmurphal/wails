@@ -176,7 +176,6 @@ type WebviewWindow struct {
 	options  WebviewWindowOptions
 	impl     webviewWindowImpl
 	implLock sync.RWMutex
-	runLock  sync.Mutex
 	id       uint
 
 	// notchWindow is set only by WindowManager.NewNotchWindow. It is kept
@@ -512,19 +511,14 @@ func (w *WebviewWindow) windowImpl() webviewWindowImpl {
 	return impl
 }
 
+var newWebviewWindowImpl = func(w *WebviewWindow) webviewWindowImpl {
+	return newWindowImpl(w)
+}
+
 func (w *WebviewWindow) Run() {
-	w.runLock.Lock()
-	defer w.runLock.Unlock()
 	if w.windowImpl() != nil {
 		return
 	}
-	// Construct the platform impl outside implLock: platform constructors
-	// (e.g. macOS cgo and purego) synchronously call RegisterHook, which
-	// acquires implLock.RLock() via windowImpl().
-	impl := newWindowImpl(w)
-	w.implLock.Lock()
-	w.impl = impl
-	w.implLock.Unlock()
 
 	// On Linux GTK4, we must wait for the application to be activated
 	// before creating windows with gtk_application_window_new()
@@ -534,7 +528,21 @@ func (w *WebviewWindow) Run() {
 		}
 	}
 
-	InvokeSync(impl.run)
+	// Construct, publish, and run the platform impl in one main-thread turn.
+	// Serializing on the UI thread eliminates any lock inversion between Run
+	// and a concurrent Show() -> InvokeSync(w.Run), keeps RegisterHook inside
+	// macOS constructors outside implLock, and guarantees callers never
+	// observe a published impl before impl.run() has initialized it.
+	InvokeSync(func() {
+		if w.windowImpl() != nil {
+			return
+		}
+		impl := newWebviewWindowImpl(w)
+		w.implLock.Lock()
+		w.impl = impl
+		w.implLock.Unlock()
+		impl.run()
+	})
 }
 
 // SetAlwaysOnTop sets the window to be always on top.
@@ -550,15 +558,16 @@ func (w *WebviewWindow) SetAlwaysOnTop(b bool) Window {
 
 // Show shows the window.
 func (w *WebviewWindow) Show() Window {
-	if globalApplication.impl == nil {
+	if globalApplication.platformImpl() == nil {
 		return w
 	}
-	if w.impl == nil || w.isDestroyed() {
+	impl := w.windowImpl()
+	if impl == nil || w.isDestroyed() {
 		InvokeSync(w.Run)
 		return w
 	}
 	w.options.Hidden = false
-	InvokeSync(w.impl.show)
+	InvokeSync(impl.show)
 	return w
 }
 

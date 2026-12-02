@@ -1002,3 +1002,26 @@ func TestRecoveryProbeConfirmsSlowLoadingLiveDocument(t *testing.T) {
 		t.Fatal("probe for current navigation 43 was rejected")
 	}
 }
+
+func TestPostRebuildSupersededNavigationFailureIsIgnored(t *testing.T) {
+	h := newRenderWatchHarness(t)
+	h.r.rebuildStarted()
+
+	// Replacement controller starts navigation A (100), then B (101) supersedes A.
+	h.r.navigationStarted(100)
+	h.r.navigationStarted(101)
+
+	// A's cancelled completion (IsSuccess=false) must NOT trigger another rebuild.
+	if h.r.isCurrentRebuildNavigationFailure(100, true) {
+		t.Fatal("cancelled earlier navigation 100 was treated as a failure of active navigation 101")
+	}
+	// B failing IS treated as a boot failure.
+	if !h.r.isCurrentRebuildNavigationFailure(101, true) {
+		t.Fatal("current navigation 101 failure was ignored")
+	}
+	// Once B succeeds, rebuildInFlight clears and nothing reports failure.
+	h.r.navigationCommitted(h.now)
+	if h.r.isCurrentRebuildNavigationFailure(101, true) {
+		t.Fatal("completed rebuild reported failure")
+	}
+}

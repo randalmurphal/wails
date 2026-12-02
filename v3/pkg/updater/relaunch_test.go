@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -120,9 +121,10 @@ func TestOSLauncherDeliversExactArgvToChildProcess(t *testing.T) {
 	t.Fatal("relaunched child process did not record its argv within timeout")
 }
 
-func TestDiscardStagingRemovesUnclaimedDirAndPreservesHelperClaim(t *testing.T) {
+func TestDiscardStagingRemovesUnclaimedDirUpdatesStateAndRetriesFailures(t *testing.T) {
 	u := New(nil)
-	stageDir := filepath.Join(t.TempDir(), "wails-update-stage")
+	parent := t.TempDir()
+	stageDir := filepath.Join(parent, "wails-update-stage")
 	if err := os.MkdirAll(stageDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -134,6 +136,8 @@ func TestDiscardStagingRemovesUnclaimedDirAndPreservesHelperClaim(t *testing.T) 
 	u.mu.Lock()
 	u.stagingDir = stageDir
 	u.resolved = payload
+	u.pending = &Release{Version: "2.0.0"}
+	u.state = StateReady
 	u.restarting = true
 	u.mu.Unlock()
 
@@ -143,15 +147,44 @@ func TestDiscardStagingRemovesUnclaimedDirAndPreservesHelperClaim(t *testing.T) 
 	if _, err := os.Stat(payload); err != nil {
 		t.Fatalf("DiscardStaging removed payload owned by helper: %v", err)
 	}
+	if got := u.State(); got != StateReady {
+		t.Fatalf("state during helper restart = %s, want %s", got, StateReady)
+	}
 
 	u.reclaimStaging(stageDir)
+
+	// Make removal fail on Unix (non-root) by removing write permission on
+	// stageDir so os.RemoveAll cannot unlink payload; verify error is returned,
+	// Restart is disabled, state leaves Ready, and stagingDir is retained for retry.
+	if runtime.GOOS != "windows" && os.Geteuid() != 0 {
+		if err := os.Chmod(stageDir, 0o500); err == nil {
+			t.Cleanup(func() { _ = os.Chmod(stageDir, 0o700) })
+			if err := u.DiscardStaging(); err == nil {
+				t.Fatal("DiscardStaging succeeded despite unwritable staging dir")
+			}
+			if got := u.DownloadedPath(); got != "" {
+				t.Fatalf("DownloadedPath after failed discard = %q, want empty", got)
+			}
+			if got := u.State(); got != StateAvailable {
+				t.Fatalf("state after failed discard = %s, want %s", got, StateAvailable)
+			}
+			if err := os.Chmod(stageDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	// Retry succeeds, removes the directory, and leaves StateAvailable (not Ready).
 	if err := u.DiscardStaging(); err != nil {
-		t.Fatalf("DiscardStaging after reclaim = %v, want nil", err)
+		t.Fatalf("DiscardStaging retry = %v, want nil", err)
 	}
 	if _, err := os.Stat(stageDir); !os.IsNotExist(err) {
 		t.Fatalf("staging dir still exists after DiscardStaging: err=%v", err)
 	}
 	if got := u.DownloadedPath(); got != "" {
 		t.Fatalf("DownloadedPath after DiscardStaging = %q, want empty", got)
+	}
+	if got := u.State(); got != StateAvailable {
+		t.Fatalf("state after DiscardStaging = %s, want %s", got, StateAvailable)
 	}
 }

@@ -595,11 +595,30 @@ func (u *Updater) discardStaging() error {
 		return ErrRestartPending
 	}
 	dir := u.stagingDir
-	u.stagingDir = ""
+	// Clear resolved and leave StateReady immediately so Restart cannot launch
+	// a partially removed payload and periodic checks are not blocked on Ready
+	// if the caller abandons the download.
 	u.resolved = ""
+	if u.state == StateReady {
+		if u.pending != nil {
+			u.state = StateAvailable
+		} else {
+			u.state = StateIdle
+		}
+	}
 	u.mu.Unlock()
+
 	if dir != "" {
-		_ = os.RemoveAll(dir)
+		if err := os.RemoveAll(dir); err != nil {
+			// Retain u.stagingDir so a later DiscardStaging or DownloadAndInstall
+			// retry can finish cleanup once the lock clears.
+			return fmt.Errorf("updater: remove staging dir: %w", err)
+		}
+		u.mu.Lock()
+		if u.stagingDir == dir {
+			u.stagingDir = ""
+		}
+		u.mu.Unlock()
 	}
 	return nil
 }
