@@ -55,7 +55,10 @@ func (w *macosWebviewWindow) setMenu(_ *Menu) {}
 
 func (w *macosWebviewWindow) showMenuBar() {}
 
-func (w *macosWebviewWindow) snapAssist() {}
+func (w *macosWebviewWindow) snapAssist()                              {}
+func (w *macosWebviewWindow) suspendWebview()                          {}
+func (w *macosWebviewWindow) resumeWebview()                           {}
+func (w *macosWebviewWindow) setMemoryUsageTargetLevel(low bool) error { return nil }
 
 func (w *macosWebviewWindow) toggleMenuBar() {}
 

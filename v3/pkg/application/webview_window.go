@@ -113,6 +113,9 @@ type (
 		toggleMenuBar()
 		setMenu(menu *Menu)
 		snapAssist()
+		suspendWebview()
+		resumeWebview()
+		setMemoryUsageTargetLevel(low bool) error
 		setContentProtection(enabled bool)
 		attachModal(modalWindow *WebviewWindow)
 		setNonClientHitTestRegions([]nonClientHitTestRegion)
@@ -547,6 +550,46 @@ func (w *WebviewWindow) Hide() Window {
 		InvokeSync(w.impl.hide)
 	}
 	return w
+}
+
+// SuspendWebview hides the window's webview surface and asks the
+// browser engine to suspend the page, releasing most of its renderer
+// and compositor memory. Intended for minimised windows: the Windows
+// implementation refuses when the window is not minimised (WebView2
+// requires the webview hidden to suspend, and hiding it under a
+// visible window would blank it). Reverse with ResumeWebview.
+// Windows-only; no-op on other platforms.
+func (w *WebviewWindow) SuspendWebview() Window {
+	if w.impl != nil && !w.isDestroyed() {
+		InvokeSync(w.impl.suspendWebview)
+	}
+	return w
+}
+
+// ResumeWebview resumes a webview suspended by SuspendWebview and
+// re-shows its surface. Safe to call unconditionally on window
+// restore - both steps are no-ops when nothing was suspended.
+// Windows-only; no-op on other platforms.
+func (w *WebviewWindow) ResumeWebview() Window {
+	if w.impl != nil && !w.isDestroyed() {
+		InvokeSync(w.impl.resumeWebview)
+	}
+	return w
+}
+
+// SetMemoryUsageTargetLevel requests WebView2's LOW (true) or NORMAL (false)
+// memory usage target level (ICoreWebView2_19). Unlike SuspendWebview, scripts
+// and timers keep running while LOW trims caches and renderer memory. Callers
+// should restore NORMAL when the window regains focus. On Windows this is a
+// no-op when the webview is already suspended (TrySuspend already manages the
+// memory target level). No-op returning nil on non-Windows platforms.
+func (w *WebviewWindow) SetMemoryUsageTargetLevel(low bool) error {
+	if w.impl == nil || w.isDestroyed() {
+		return nil
+	}
+	return InvokeSyncWithError(func() error {
+		return w.impl.setMemoryUsageTargetLevel(low)
+	})
 }
 
 func (w *WebviewWindow) SetURL(s string) Window {

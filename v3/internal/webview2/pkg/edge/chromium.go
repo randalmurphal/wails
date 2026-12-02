@@ -74,6 +74,7 @@ type Chromium struct {
 	navigationStarting               *ICoreWebView2NavigationStartingEventHandler
 	navigationCompleted              *ICoreWebView2NavigationCompletedEventHandler
 	processFailed                    *ICoreWebView2ProcessFailedEventHandler
+	trySuspendCompleted              *iCoreWebView2TrySuspendCompletedHandler
 
 	environment            *ICoreWebView2Environment
 	webview2RuntimeVersion string
@@ -98,6 +99,7 @@ type Chromium struct {
 	NavigationStartingCallback               func(sender *ICoreWebView2)
 	NavigationCompletedCallback              func(sender *ICoreWebView2, args *ICoreWebView2NavigationCompletedEventArgs)
 	ProcessFailedCallback                    func(sender *ICoreWebView2, args *ICoreWebView2ProcessFailedEventArgs)
+	TrySuspendCompletedCallback              func(errorCode uintptr, isSuccessful bool)
 	ContainsFullScreenElementChangedCallback func(sender *ICoreWebView2, args *ICoreWebView2ContainsFullScreenElementChangedEventArgs)
 	AcceleratorKeyCallback                   func(uint) bool
 	// MoveFocusRequestedCallback is called when the user tabs (or shift+tabs)
@@ -141,6 +143,7 @@ func NewChromium() *Chromium {
 	e.navigationStarting = newICoreWebView2NavigationStartingEventHandler(e)
 	e.navigationCompleted = newICoreWebView2NavigationCompletedEventHandler(e)
 	e.processFailed = newICoreWebView2ProcessFailedEventHandler(e)
+	e.trySuspendCompleted = newICoreWebView2TrySuspendCompletedHandler(e)
 	e.containsFullScreenElementChanged = newICoreWebView2ContainsFullScreenElementChangedEventHandler(e)
 	/*
 		// Pinner seems to panic in some cases as reported on Discord, maybe during shutdown when GC detects pinned objects
@@ -175,6 +178,7 @@ func (e *Chromium) ShuttingDown() {
 	e.NavigationStartingCallback = nil
 	e.NavigationCompletedCallback = nil
 	e.ProcessFailedCallback = nil
+	e.TrySuspendCompletedCallback = nil
 	e.ContainsFullScreenElementChangedCallback = nil
 	e.AcceleratorKeyCallback = nil
 	e.MoveFocusRequestedCallback = nil
@@ -1003,6 +1007,85 @@ func (e *Chromium) ProcessFailed(sender *ICoreWebView2, args *ICoreWebView2Proce
 		e.ProcessFailedCallback(sender, args)
 	}
 	return 0
+}
+
+func (e *Chromium) TrySuspendCompleted(errorCode uintptr, isSuccessful bool) uintptr {
+	if !e.shuttingDown && e.TrySuspendCompletedCallback != nil {
+		e.TrySuspendCompletedCallback(errorCode, isSuccessful)
+	}
+	return 0
+}
+
+// TrySuspend asks the browser to suspend the WebView, dropping most of
+// its renderer and compositor memory. The WebView must be hidden first
+// (call Hide()); a visible WebView fails with ERROR_INVALID_STATE. The
+// async outcome is reported via TrySuspendCompletedCallback. Requires
+// WebView2 Runtime 1.0.865+ (ICoreWebView2_3); older runtimes error.
+func (e *Chromium) TrySuspend() error {
+	if !e.IsReady() || e.webview == nil {
+		return errors.New("webview not ready")
+	}
+	wv3 := e.webview.GetICoreWebView2_3()
+	if wv3 == nil {
+		return errors.New("ICoreWebView2_3 unavailable (WebView2 Runtime too old)")
+	}
+	defer wv3.Release()
+	return wv3.TrySuspend(e.trySuspendCompleted)
+}
+
+// Resume resumes a suspended WebView. Success no-op when not suspended.
+func (e *Chromium) Resume() error {
+	if !e.IsReady() || e.webview == nil {
+		return errors.New("webview not ready")
+	}
+	wv3 := e.webview.GetICoreWebView2_3()
+	if wv3 == nil {
+		return errors.New("ICoreWebView2_3 unavailable (WebView2 Runtime too old)")
+	}
+	defer wv3.Release()
+	return wv3.Resume()
+}
+
+// IsSuspended reports whether the WebView is currently suspended.
+func (e *Chromium) IsSuspended() (bool, error) {
+	if !e.IsReady() || e.webview == nil {
+		return false, errors.New("webview not ready")
+	}
+	wv3 := e.webview.GetICoreWebView2_3()
+	if wv3 == nil {
+		return false, errors.New("ICoreWebView2_3 unavailable (WebView2 Runtime too old)")
+	}
+	defer wv3.Release()
+	return wv3.GetIsSuspended()
+}
+
+// SetMemoryUsageTargetLevel sets the WebView2 memory usage target level
+// (ICoreWebView2_19). Scripts and timers keep running in LOW mode while
+// Chromium trims caches and renderer memory. Callers should restore NORMAL
+// when the window becomes active and avoid calling while suspended.
+func (e *Chromium) SetMemoryUsageTargetLevel(level COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL) error {
+	if !e.IsReady() || e.webview == nil {
+		return errors.New("webview not ready")
+	}
+	wv19 := e.webview.GetICoreWebView2_19()
+	if wv19 == nil {
+		return errors.New("ICoreWebView2_19 unavailable (WebView2 Runtime too old)")
+	}
+	defer wv19.Release()
+	return wv19.PutMemoryUsageTargetLevel(level)
+}
+
+// GetMemoryUsageTargetLevel returns the current WebView2 memory usage target level.
+func (e *Chromium) GetMemoryUsageTargetLevel() (COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL, error) {
+	if !e.IsReady() || e.webview == nil {
+		return 0, errors.New("webview not ready")
+	}
+	wv19 := e.webview.GetICoreWebView2_19()
+	if wv19 == nil {
+		return 0, errors.New("ICoreWebView2_19 unavailable (WebView2 Runtime too old)")
+	}
+	defer wv19.Release()
+	return wv19.GetMemoryUsageTargetLevel()
 }
 
 func (e *Chromium) Bounds() *Rect {

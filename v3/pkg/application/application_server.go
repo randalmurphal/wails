@@ -580,6 +580,9 @@ func (w *serverWebviewWindow) hideMenuBar()                                     
 func (w *serverWebviewWindow) toggleMenuBar()                                      {}
 func (w *serverWebviewWindow) setMenu(menu *Menu)                                  {}
 func (w *serverWebviewWindow) snapAssist()                                         {}
+func (w *serverWebviewWindow) suspendWebview()                                     {}
+func (w *serverWebviewWindow) resumeWebview()                                      {}
+func (w *serverWebviewWindow) setMemoryUsageTargetLevel(_ bool) error              { return nil }
 func (w *serverWebviewWindow) attachModal(modalWindow *WebviewWindow)              {}
 func (w *serverWebviewWindow) setContentProtection(enabled bool)                   {}
 func (w *serverWebviewWindow) setNonClientHitTestRegions([]nonClientHitTestRegion) {}
