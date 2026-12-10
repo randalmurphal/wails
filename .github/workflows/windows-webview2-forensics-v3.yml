@@ -95,6 +95,13 @@ jobs:
         run: |
           go test -count=1 -v -timeout 25m -tags webview2_recovery_test -run '^(TestLiveBrowserShortStall|TestLiveBrowserStallBeforeFirstNavigation|TestLiveBrowserStallRecovery|TestLiveBrowserStallCap|TestLiveRenderHangSameOrigin)$' ./pkg/application
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Live rebuild indicator on a shown window
+        if: ${{ !cancelled() && steps.runtime.outcome == 'success' }}
+        env:
+          WAILS_RENDER_FORENSICS_ARTIFACTS: ${{ runner.temp }}\render-forensics
+        run: |
+          go test -count=1 -v -timeout 5m -tags webview2_recovery_test -run '^TestLiveRebuildIndicatorPaint$' ./pkg/application
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Live controller recovery with injected failures
         if: ${{ !cancelled() && steps.runtime.outcome == 'success' }}
         run: ./scripts/test-webview2-recovery.ps1
