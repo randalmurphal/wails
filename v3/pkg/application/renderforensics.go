@@ -38,13 +38,13 @@ const (
 	// support engineer can grep it.
 	renderForensicsBreadcrumbFile = "render-hang-breadcrumbs.jsonl"
 
-	// renderForensicsEpisodeKeep is how many hang captures keep their dumps.
+	// renderForensicsDumpKeep is how many hang captures keep their dumps.
 	// One capture writes several files (renderer, browser, GPU), so retention
 	// counts captures, not files: counting files would let one capture evict
 	// the previous one. Dumps of this shape (thread stacks, no full memory)
 	// run tens of megabytes each; keeping three captures means a repeat
 	// within one session still leaves the first occurrence on disk.
-	renderForensicsEpisodeKeep = 3
+	renderForensicsDumpKeep = 3
 
 	// renderForensicsBreadcrumbMaxBytes caps the breadcrumb log. Records are
 	// a few hundred bytes, so this is thousands of episodes — far more than
@@ -127,11 +127,9 @@ type renderForensicsRecord struct {
 	Error string `json:"error,omitempty"`
 }
 
-// renderHangState is the host's view of the window at the moment a hang is
-// declared. It answers "what did the host believe, and what did the window
-// and WebView2 report" without the dump having to. Every field is a number,
-// a flag, or a fixed string from this package: nothing here may carry page
-// content, a URL, a title or a path.
+// renderHangState is the watchdog's and the host window's state at the moment
+// a hang is declared. Every field is a number, a flag, or a fixed string from
+// this package: nothing here may carry page content, a URL, a title or a path.
 type renderHangState struct {
 	// Watchdog counters and flags.
 	PingSerial        uint64 `json:"pingSerial"`
@@ -142,61 +140,30 @@ type renderHangState struct {
 	StandDownReason   string `json:"standDownReason,omitempty"`
 	HostSuspended     bool   `json:"hostSuspended"`
 	RebuildInFlight   bool   `json:"rebuildInFlight"`
-	RecoveryPending   bool   `json:"recoveryPending"`
 	Attempts          int    `json:"attempts"`
 
-	// Host window, read with plain user32 calls.
-	WindowStyle  string `json:"windowStyle"`
-	Minimized    bool   `json:"minimized"`
-	Maximized    bool   `json:"maximized"`
-	Visible      bool   `json:"visible"`
-	Focused      bool   `json:"focused"`
-	ClientWidth  int32  `json:"clientWidth"`
-	ClientHeight int32  `json:"clientHeight"`
-
-	// WebView2 getters, each rendered by renderProbeResult: the value, or
-	// the HRESULT the getter failed with.
-	WebviewSuspended  string `json:"webviewSuspended"`
-	MemoryTargetLevel string `json:"memoryTargetLevel"`
-	ControllerVisible string `json:"controllerVisible"`
+	// Host window: one GWL_STYLE read, which the three flags derive from,
+	// plus the foreground check. No WebView2 call: the browser process may
+	// be the party that stopped answering.
+	WindowStyle string `json:"windowStyle"`
+	Minimized   bool   `json:"minimized"`
+	Maximized   bool   `json:"maximized"`
+	Visible     bool   `json:"visible"`
+	Focused     bool   `json:"focused"`
 }
 
-// renderErrorCode reduces an error to something safe to record: the HRESULT
-// or Win32 error number when there is one, and a fixed word otherwise. Error
-// strings are never recorded, because an os error carries the path it was
-// about.
+// renderErrorCode reduces a call's result to something safe to record: "ok",
+// the HRESULT or Win32 error number when there is one, and a fixed word
+// otherwise. Error text is never recorded: an os error carries its path.
 func renderErrorCode(err error) string {
 	if err == nil {
-		return ""
+		return "ok"
 	}
 	var errno syscall.Errno
 	if errors.As(err, &errno) {
 		return fmt.Sprintf("0x%08x", uint32(errno))
 	}
 	return "unavailable"
-}
-
-// renderResultCode renders the outcome of a call for a log line: "ok", the
-// HRESULT, or "unavailable".
-func renderResultCode(err error) string {
-	if err == nil {
-		return "ok"
-	}
-	return renderErrorCode(err)
-}
-
-// renderProbeResult renders one WebView2 getter for the hang snapshot: the
-// value when the getter succeeded, "hr=0x..." when it failed with an HRESULT,
-// and "unavailable" when it could not be called (old runtime, no controller).
-func renderProbeResult(value string, err error) string {
-	if err == nil {
-		return value
-	}
-	code := renderErrorCode(err)
-	if code == "unavailable" {
-		return code
-	}
-	return "hr=" + code
 }
 
 // Result values for dump records.
@@ -233,6 +200,12 @@ type renderForensicsState struct {
 	// startedAt is when the captured episode was declared, and the base for
 	// the duration in the close record.
 	startedAt time.Time
+
+	// browserPID is the browser process id the capture read for the open
+	// episode, or 0. A rebuild during that episode takes it to observe
+	// whether the old browser process exits, so the rebuild never has to ask
+	// the controller itself. Cleared when the episode closes.
+	browserPID uint32
 }
 
 // claimCapture reports whether this window should capture forensics for
@@ -255,6 +228,7 @@ func (s *renderForensicsState) closeCapture(episode uint64, now time.Time) (time
 		return 0, false
 	}
 	s.open = false
+	s.browserPID = 0
 	elapsed := now.Sub(s.startedAt)
 	if elapsed < 0 {
 		// A clock step backwards must not produce a negative duration in the
@@ -264,13 +238,13 @@ func (s *renderForensicsState) closeCapture(episode uint64, now time.Time) (time
 	return elapsed, true
 }
 
-// renderDumpTargets picks the processes worth a minidump: every renderer,
-// then the browser process, then the GPU process. A watchdog hang means a
+// renderDumpTargets picks the processes worth a minidump: the browser
+// process, then every renderer, then the GPU process. A watchdog hang means a
 // script request went unanswered, and the party that failed to answer can be
 // the renderer, the browser process that relays the request, or the GPU
 // process either of them is waiting on. Utility and helper processes are left
-// out. Renderers go first because they are the dumps this capture has always
-// taken.
+// out. The browser goes first: it is the one a renderer dump cannot speak
+// for, and the dumps are written one after another.
 //
 // browserPID is the id the controller reported. It is added as the browser
 // target when the enumeration did not list a browser process (an old runtime
@@ -291,7 +265,7 @@ func renderDumpTargets(processes []renderForensicsProcess, browserPID uint32) []
 	if len(browsers) == 0 && browserPID != 0 {
 		browsers = append(browsers, renderForensicsProcess{PID: browserPID, Kind: "browser", Role: renderProcessBrowser})
 	}
-	targets := append(renderers, browsers...)
+	targets := append(browsers, renderers...)
 	return append(targets, gpus...)
 }
 
@@ -324,8 +298,8 @@ func renderPIDList(processes []renderForensicsProcess) string {
 // renderDumpFileName is the name one dump gets:
 // renderer-hang-<stamp>-<kind>-pid<pid>.dmp. The stamp is the moment the
 // capture started, shared by every dump of that capture, so it is also what
-// retention groups by. It is UTC and sorts lexicographically, so the
-// directory listing is chronological even before retention looks at mtimes.
+// retention groups and orders by. It is UTC and sorts lexicographically, so
+// the directory listing is chronological too.
 func renderDumpFileName(now time.Time, kind string, pid uint32) string {
 	return fmt.Sprintf("%s%s-%s-pid%d%s",
 		renderForensicsDumpPrefix,
@@ -400,66 +374,40 @@ func isRenderDumpFile(name string) bool {
 		strings.HasSuffix(name, renderForensicsDumpSuffix)
 }
 
-// renderDumpFile is a dump on disk, as retention sees it.
-type renderDumpFile struct {
-	Name    string
-	ModTime time.Time
-}
-
-// renderDumpCaptureKey names the capture a dump file belongs to: the stamp
-// right after the prefix. Every dump one capture writes shares that stamp,
-// and older names (renderer-hang-<stamp>-pid<pid>.dmp) carry it in the same
-// place. A name without the prefix is its own capture.
+// renderDumpCaptureKey names the capture a dump file belongs to: the UTC
+// stamp right after the prefix. Every dump one capture writes shares that
+// stamp, and older names (renderer-hang-<stamp>-pid<pid>.dmp) carry it in the
+// same place.
 func renderDumpCaptureKey(name string) string {
-	rest := strings.TrimPrefix(name, renderForensicsDumpPrefix)
-	key, _, _ := strings.Cut(rest, "-")
+	key, _, _ := strings.Cut(strings.TrimPrefix(name, renderForensicsDumpPrefix), "-")
 	return key
 }
 
-// renderDumpsToEvict names the dumps to delete so that the newest keep
-// captures remain, each with all of its files. A capture's age is its newest
-// file's mtime; ties break on the capture key, which is stamped, so the
-// result is deterministic even on a filesystem with coarse timestamps. Files
-// are returned oldest capture first, by name within a capture. The input is
-// not mutated.
-func renderDumpsToEvict(files []renderDumpFile, keep int) []string {
-	if keep < 0 {
-		keep = 0
-	}
-	type capture struct {
-		key    string
-		newest time.Time
-		names  []string
-	}
-	byKey := make(map[string]*capture)
-	var captures []*capture
-	for _, file := range files {
-		key := renderDumpCaptureKey(file.Name)
-		c, ok := byKey[key]
-		if !ok {
-			c = &capture{key: key, newest: file.ModTime}
-			byKey[key] = c
-			captures = append(captures, c)
+// renderDumpsToEvict names the dumps to delete so that the keep newest
+// captures remain, each with all of its files. Captures are ordered by their
+// stamp, which sorts chronologically, so file write times play no part. The
+// input is not mutated.
+func renderDumpsToEvict(names []string, keep int) []string {
+	keys := make([]string, 0, len(names))
+	seen := make(map[string]bool)
+	for _, name := range names {
+		if key := renderDumpCaptureKey(name); !seen[key] {
+			seen[key] = true
+			keys = append(keys, key)
 		}
-		if file.ModTime.After(c.newest) {
-			c.newest = file.ModTime
-		}
-		c.names = append(c.names, file.Name)
 	}
-	if len(captures) <= keep {
-		return nil
+	sort.Sort(sort.Reverse(sort.StringSlice(keys)))
+	kept := make(map[string]bool)
+	for i := 0; i < keep && i < len(keys); i++ {
+		kept[keys[i]] = true
 	}
-	sort.Slice(captures, func(a, b int) bool {
-		if captures[a].newest.Equal(captures[b].newest) {
-			return captures[a].key < captures[b].key
-		}
-		return captures[a].newest.Before(captures[b].newest)
-	})
 	var evict []string
-	for _, c := range captures[:len(captures)-keep] {
-		sort.Strings(c.names)
-		evict = append(evict, c.names...)
+	for _, name := range names {
+		if !kept[renderDumpCaptureKey(name)] {
+			evict = append(evict, name)
+		}
 	}
+	sort.Strings(evict)
 	return evict
 }
 

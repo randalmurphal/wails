@@ -87,12 +87,17 @@ func TestRenderForensicsCloseCapture(t *testing.T) {
 		if !state.claimCapture(`C:\forensics`, 2, base) {
 			t.Fatal("claimCapture refused a fresh episode")
 		}
+		state.browserPID = 4242
 		duration, ok := state.closeCapture(2, base.Add(7*time.Second))
 		if !ok {
 			t.Fatal("closeCapture refused the open episode")
 		}
 		if duration != 7*time.Second {
 			t.Fatalf("duration = %v, want 7s", duration)
+		}
+		// A later rebuild outside this episode must not observe its browser.
+		if state.browserPID != 0 {
+			t.Fatalf("browserPID = %d after the episode closed, want 0", state.browserPID)
 		}
 		// endRenderRecovery is called by several unrelated paths; only the
 		// first may produce a record.
@@ -140,10 +145,10 @@ func TestRenderDumpTargets(t *testing.T) {
 	pids := func(targets []renderForensicsProcess) string {
 		return renderPIDList(targets)
 	}
-	// Renderers first, then the browser, then the GPU; utility left out. The
-	// controller-reported browser id is not added when enumeration already
-	// listed a browser.
-	if got, want := pids(renderDumpTargets(processes, 100)), "200 400 100 300"; got != want {
+	// The browser first, then the renderers, then the GPU; utility left out.
+	// The controller-reported browser id is not added when enumeration
+	// already listed a browser.
+	if got, want := pids(renderDumpTargets(processes, 100)), "100 200 400 300"; got != want {
 		t.Fatalf("renderDumpTargets = %q, want %q", got, want)
 	}
 	if got := renderDumpTargets(nil, 0); got != nil {
@@ -209,129 +214,64 @@ func TestRenderDumpFileNameAndRecognition(t *testing.T) {
 }
 
 func TestRenderDumpsToEvict(t *testing.T) {
-	at := func(minute int) time.Time {
-		return time.Date(2026, 8, 18, 12, minute, 0, 0, time.UTC)
-	}
-
+	const (
+		first  = "renderer-hang-20260818T120100.000Z"
+		second = "renderer-hang-20260818T120200.000Z"
+		third  = "renderer-hang-20260818T120300.000Z"
+	)
 	tests := []struct {
 		name  string
-		files []renderDumpFile
+		names []string
 		keep  int
 		want  []string
 	}{
 		{
-			name: "nothing to do under the bound",
-			files: []renderDumpFile{
-				{Name: "b.dmp", ModTime: at(2)},
-				{Name: "a.dmp", ModTime: at(1)},
+			// One capture writes several dumps. Counting files would let the
+			// newest capture's three dumps evict the previous capture.
+			name: "retention counts captures, not files",
+			names: []string{
+				second + "-browser-pid4.dmp", first + "-renderer-pid2.dmp", second + "-gpu-pid6.dmp",
+				first + "-browser-pid1.dmp", second + "-renderer-pid5.dmp", first + "-gpu-pid3.dmp",
 			},
-			keep: 3,
+			keep: 2,
 		},
 		{
-			name: "nothing to do exactly at the bound",
-			files: []renderDumpFile{
-				{Name: "a.dmp", ModTime: at(1)},
-				{Name: "b.dmp", ModTime: at(2)},
-				{Name: "c.dmp", ModTime: at(3)},
+			// Order comes from the stamp, not from listing order, and an
+			// older-format name belongs to the capture its stamp names.
+			name: "the oldest capture goes whole",
+			names: []string{
+				third + "-browser-pid7.dmp", first + "-pid2.dmp", second + "-renderer-pid5.dmp",
+				second + "-browser-pid4-2.dmp", first + "-gpu-pid3.dmp",
 			},
-			keep: 3,
+			keep: 2,
+			want: []string{first + "-gpu-pid3.dmp", first + "-pid2.dmp"},
 		},
 		{
-			name: "oldest first, newest kept",
-			files: []renderDumpFile{
-				{Name: "c.dmp", ModTime: at(3)},
-				{Name: "a.dmp", ModTime: at(1)},
-				{Name: "e.dmp", ModTime: at(5)},
-				{Name: "b.dmp", ModTime: at(2)},
-				{Name: "d.dmp", ModTime: at(4)},
-			},
-			keep: 3,
-			want: []string{"a.dmp", "b.dmp"},
+			name:  "keep zero evicts everything",
+			names: []string{first + "-browser-pid1.dmp"},
+			keep:  0,
+			want:  []string{first + "-browser-pid1.dmp"},
 		},
 		{
-			name: "equal mtimes break on name for determinism",
-			files: []renderDumpFile{
-				{Name: "z.dmp", ModTime: at(1)},
-				{Name: "a.dmp", ModTime: at(1)},
-				{Name: "m.dmp", ModTime: at(1)},
-			},
-			keep: 1,
-			want: []string{"a.dmp", "m.dmp"},
-		},
-		{
-			name: "keep zero evicts everything",
-			files: []renderDumpFile{
-				{Name: "a.dmp", ModTime: at(1)},
-			},
-			keep: 0,
-			want: []string{"a.dmp"},
-		},
-		{
-			name: "a negative bound is treated as zero",
-			files: []renderDumpFile{
-				{Name: "a.dmp", ModTime: at(1)},
-			},
-			keep: -2,
-			want: []string{"a.dmp"},
+			name:  "a negative bound is treated as zero",
+			names: []string{first + "-browser-pid1.dmp"},
+			keep:  -2,
+			want:  []string{first + "-browser-pid1.dmp"},
 		},
 		{
 			name: "empty directory",
 			keep: 3,
 		},
-		{
-			// One capture writes several dumps. Counting files would let the
-			// newest capture's three dumps evict the whole previous capture.
-			name: "retention counts captures, not files",
-			files: []renderDumpFile{
-				{Name: "renderer-hang-20260818T120100.000Z-renderer-pid2.dmp", ModTime: at(1)},
-				{Name: "renderer-hang-20260818T120100.000Z-browser-pid1.dmp", ModTime: at(1)},
-				{Name: "renderer-hang-20260818T120100.000Z-gpu-pid3.dmp", ModTime: at(1)},
-				{Name: "renderer-hang-20260818T120200.000Z-renderer-pid5.dmp", ModTime: at(2)},
-				{Name: "renderer-hang-20260818T120200.000Z-browser-pid4.dmp", ModTime: at(2)},
-				{Name: "renderer-hang-20260818T120200.000Z-gpu-pid6.dmp", ModTime: at(2)},
-			},
-			keep: 2,
-		},
-		{
-			name: "the oldest capture goes whole, including an older-format name",
-			files: []renderDumpFile{
-				{Name: "renderer-hang-20260818T120300.000Z-browser-pid7.dmp", ModTime: at(3)},
-				{Name: "renderer-hang-20260818T120100.000Z-pid2.dmp", ModTime: at(1)},
-				{Name: "renderer-hang-20260818T120200.000Z-renderer-pid5.dmp", ModTime: at(2)},
-				{Name: "renderer-hang-20260818T120200.000Z-browser-pid4-2.dmp", ModTime: at(2)},
-				{Name: "renderer-hang-20260818T120100.000Z-gpu-pid3.dmp", ModTime: at(1)},
-			},
-			keep: 2,
-			want: []string{
-				"renderer-hang-20260818T120100.000Z-gpu-pid3.dmp",
-				"renderer-hang-20260818T120100.000Z-pid2.dmp",
-			},
-		},
-		{
-			// A capture whose last dump landed late is as new as that dump.
-			name: "a capture's age is its newest file",
-			files: []renderDumpFile{
-				{Name: "renderer-hang-20260818T120100.000Z-renderer-pid2.dmp", ModTime: at(1)},
-				{Name: "renderer-hang-20260818T120100.000Z-browser-pid1.dmp", ModTime: at(9)},
-				{Name: "renderer-hang-20260818T120200.000Z-renderer-pid5.dmp", ModTime: at(2)},
-			},
-			keep: 1,
-			want: []string{"renderer-hang-20260818T120200.000Z-renderer-pid5.dmp"},
-		},
 	}
-
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			input := make([]renderDumpFile, len(test.files))
-			copy(input, test.files)
+			input := append([]string(nil), test.names...)
 			got := renderDumpsToEvict(input, test.keep)
 			if strings.Join(got, ",") != strings.Join(test.want, ",") {
 				t.Fatalf("renderDumpsToEvict = %v, want %v", got, test.want)
 			}
-			for i := range input {
-				if input[i] != test.files[i] {
-					t.Fatal("renderDumpsToEvict reordered its input")
-				}
+			if strings.Join(input, ",") != strings.Join(test.names, ",") {
+				t.Fatal("renderDumpsToEvict reordered its input")
 			}
 		})
 	}
@@ -416,9 +356,6 @@ func TestRenderForensicsLine(t *testing.T) {
 			LastPongSerial:    6,
 			LastPingSentAgeMs: -1,
 			WindowStyle:       "0x16cf0000",
-			WebviewSuspended:  "false",
-			MemoryTargetLevel: "hr=0x80004002",
-			ControllerVisible: "unavailable",
 		},
 	}
 	line, err := renderForensicsLine(record)
@@ -441,8 +378,7 @@ func TestRenderForensicsLine(t *testing.T) {
 	}
 	for _, key := range []string{"ts", "event", "episode", "window", "reason", "runtimeVersion", "browserPid", "processes", "dumpTargets",
 		"pingSerial", "lastPongSerial", "lastPongAgeMs", "lastPingSentAgeMs", "nonPongStreak", "hostSuspended",
-		"rebuildInFlight", "recoveryPending", "attempts", "windowStyle", "minimized", "maximized", "visible",
-		"focused", "clientWidth", "clientHeight", "webviewSuspended", "memoryTargetLevel", "controllerVisible"} {
+		"rebuildInFlight", "attempts", "windowStyle", "minimized", "maximized", "visible", "focused"} {
 		if _, ok := decoded[key]; !ok {
 			t.Fatalf("breadcrumb is missing %q: %s", key, line)
 		}
@@ -463,16 +399,16 @@ func TestRenderForensicsLine(t *testing.T) {
 	if err := json.Unmarshal(dumpLine, &dump); err != nil {
 		t.Fatalf("dump line is not valid JSON: %v", err)
 	}
-	for _, key := range []string{"pingSerial", "windowStyle", "attempts", "webviewSuspended"} {
+	for _, key := range []string{"pingSerial", "windowStyle", "attempts", "focused"} {
 		if _, ok := dump[key]; ok {
 			t.Fatalf("dump breadcrumb carries snapshot field %q: %s", key, dumpLine)
 		}
 	}
 }
 
-func TestRenderErrorCodeAndProbeResult(t *testing.T) {
-	if got := renderErrorCode(nil); got != "" {
-		t.Fatalf("renderErrorCode(nil) = %q, want empty", got)
+func TestRenderErrorCode(t *testing.T) {
+	if got := renderErrorCode(nil); got != "ok" {
+		t.Fatalf("renderErrorCode(nil) = %q, want ok", got)
 	}
 	// An HRESULT survives wrapping and is rendered as a number.
 	wrapped := fmt.Errorf("OpenProcess(1): %w", syscall.Errno(0x80070005))
@@ -484,21 +420,6 @@ func TestRenderErrorCodeAndProbeResult(t *testing.T) {
 	pathErr := errors.New("open C:\\some\\dir\\file.dmp: denied")
 	if got := renderErrorCode(pathErr); got != "unavailable" {
 		t.Fatalf("renderErrorCode(text error) = %q, want unavailable", got)
-	}
-	if got := renderResultCode(nil); got != "ok" {
-		t.Fatalf("renderResultCode(nil) = %q, want ok", got)
-	}
-	if got, want := renderResultCode(syscall.Errno(0x80004004)), "0x80004004"; got != want {
-		t.Fatalf("renderResultCode(HRESULT) = %q, want %q", got, want)
-	}
-	if got := renderProbeResult("true", nil); got != "true" {
-		t.Fatalf("renderProbeResult(ok) = %q, want the value", got)
-	}
-	if got, want := renderProbeResult("ignored", syscall.Errno(0x8007139f)), "hr=0x8007139f"; got != want {
-		t.Fatalf("renderProbeResult(HRESULT) = %q, want %q", got, want)
-	}
-	if got := renderProbeResult("ignored", errors.New("webview not ready")); got != "unavailable" {
-		t.Fatalf("renderProbeResult(not ready) = %q, want unavailable", got)
 	}
 }
 

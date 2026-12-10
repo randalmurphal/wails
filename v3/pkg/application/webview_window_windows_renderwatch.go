@@ -4,7 +4,6 @@ package application
 
 import (
 	"fmt"
-	"strconv"
 	"time"
 
 	"github.com/wailsapp/wails/v3/internal/webview2/pkg/edge"
@@ -172,44 +171,23 @@ func (w *windowsWebviewWindow) windowStyleHex() string {
 	return fmt.Sprintf("0x%08x", uint32(w32.GetWindowLong(w.hwnd, w32.GWL_STYLE)))
 }
 
-// renderHangSnapshot is the hang breadcrumb's view of the watchdog, the
-// window and the WebView2 at the moment the hang is declared. Main thread
-// only.
-//
-// The WebView2 reads are property getters only: IsSuspended,
-// MemoryUsageTargetLevel and the controller's IsVisible, each reporting state
-// this host set itself. Nothing that needs a round trip to the browser
-// process is called here (ExecuteScript, CallDevToolsProtocolMethod,
-// cookie or favicon reads, TrySuspend): the browser process may be the party
-// that stopped answering, and a call that waits on it would hang the UI
-// thread inside the hang handler.
+// renderHangSnapshot is the hang breadcrumb's view of the watchdog and the
+// host window at the moment the hang is declared. Main thread only. It makes
+// no WebView2 call: the browser process may be the party that stopped
+// answering, and a call that waits on it would hang the UI thread inside the
+// hang handler.
 func (w *windowsWebviewWindow) renderHangSnapshot() *renderHangState {
 	state := w.renderRecovery.snapshot(time.Now())
-	state.RecoveryPending = w.webviewRecoveryPending
 	state.Attempts = w.webviewRecoveryAttempts
-	state.WindowStyle = w.windowStyleHex()
+	state.WindowStyle = "none"
 	if w.hwnd != 0 {
-		state.Minimized = w.isMinimised()
-		state.Maximized = w.isMaximised()
-		state.Visible = w.isVisible()
+		style := uint32(w32.GetWindowLong(w.hwnd, w32.GWL_STYLE))
+		state.WindowStyle = fmt.Sprintf("0x%08x", style)
+		state.Minimized = style&w32.WS_MINIMIZE != 0
+		state.Maximized = style&w32.WS_MAXIMIZE != 0
+		state.Visible = style&w32.WS_VISIBLE != 0
 		state.Focused = w.isFocused()
-		if rc, ok := w32.TryGetClientRect(w.hwnd); ok {
-			state.ClientWidth = rc.Right - rc.Left
-			state.ClientHeight = rc.Bottom - rc.Top
-		}
 	}
-	if w.chromium == nil {
-		state.WebviewSuspended = "unavailable"
-		state.MemoryTargetLevel = "unavailable"
-		state.ControllerVisible = "unavailable"
-		return &state
-	}
-	suspended, err := w.chromium.IsSuspended()
-	state.WebviewSuspended = renderProbeResult(strconv.FormatBool(suspended), err)
-	level, err := w.chromium.GetMemoryUsageTargetLevel()
-	state.MemoryTargetLevel = renderProbeResult(strconv.FormatUint(uint64(level), 10), err)
-	visible, err := w.chromium.ControllerIsVisible()
-	state.ControllerVisible = renderProbeResult(strconv.FormatBool(visible), err)
 	return &state
 }
 
@@ -401,13 +379,11 @@ func (w *windowsWebviewWindow) beginRenderRecovery(origin *edge.Chromium, reason
 	navController := w.chromium
 	r.expectRecoveryNavigation()
 	navErr := navController.NavigateWithError(url)
-	if r.milestones.claim(episode, renderMilestoneNavigate) {
-		globalApplication.info("webview2: render recovery re-navigation requested",
-			"window", w.parent.id,
-			"episode", episode,
-			"result", renderResultCode(navErr),
-			"deadline", renderRecoveryNavigateDeadline.String())
-	}
+	globalApplication.info("webview2: render recovery re-navigation requested",
+		"window", w.parent.id,
+		"episode", episode,
+		"result", renderErrorCode(navErr),
+		"deadline", renderRecoveryNavigateDeadline.String())
 	w.setWebviewSuspended(false)
 	r.recoveryProbeTimer = time.AfterFunc(renderRecoveryProbeDelay, func() {
 		InvokeAsync(func() { w.sendRenderRecoveryProbe(episode, navController) })
@@ -426,49 +402,34 @@ func (w *windowsWebviewWindow) sendRenderRecoveryProbe(episode uint64, origin *e
 		return
 	}
 	r := &w.renderRecovery
-	if origin == nil || w.chromium != origin || !w.chromium.IsReady() {
-		if r.milestones.claim(episode, renderMilestoneProbeDispatched) {
-			globalApplication.info("webview2: render recovery probe not sent",
-				"window", w.parent.id, "episode", episode, "controllerCurrent", false)
-		}
-		return
-	}
-	if !r.acceptRecoveryProbe(episode) {
-		// The usual reason is that NavigationStarting never arrived for the
-		// re-navigation, which is exactly what this line has to show.
-		if r.milestones.claim(episode, renderMilestoneProbeDispatched) {
-			globalApplication.info("webview2: render recovery probe not sent",
-				"window", w.parent.id, "episode", episode, "controllerCurrent", true,
-				"episodeOpen", r.active && r.episode == episode,
-				"navigationStarted", r.recoveryNavID != 0,
-				"navigationFailed", r.recoveryNavFailed)
-		}
-		return
-	}
-	// Capture the navigation ID that this probe is proving so a late reply from
-	// a superseded navigation cannot validate a newer document.
+	// navID is the navigation this probe would prove, captured now so a late
+	// reply from a superseded navigation cannot validate a newer document.
 	navID := r.recoveryNavID
-	err := origin.EvalWithCompletion(renderRecoveryProbeScript, func(errorCode uintptr, result string) {
-		current := !w.isWindowTearingDown() && w.chromium == origin
-		accepted := current && w.renderRecovery.recordRecoveryProbeResult(episode, navID, errorCode, result)
-		if w.renderRecovery.milestones.claim(episode, renderMilestoneProbeCompleted) {
-			globalApplication.info("webview2: render recovery probe completed",
-				"window", w.parent.id, "episode", episode,
-				"hresult", fmt.Sprintf("0x%08x", uint32(errorCode)),
-				"pong", isRenderPongResult(result),
-				"controllerCurrent", current,
-				"accepted", accepted)
+	dispatch := "skipped: controller replaced or not ready"
+	if origin != nil && w.chromium == origin && w.chromium.IsReady() {
+		dispatch = "skipped: episode closed, or its navigation not started or failed"
+		if r.acceptRecoveryProbe(episode) {
+			err := origin.EvalWithCompletion(renderRecoveryProbeScript, func(errorCode uintptr, result string) {
+				current := !w.isWindowTearingDown() && w.chromium == origin
+				accepted := current && w.renderRecovery.recordRecoveryProbeResult(episode, navID, errorCode, result)
+				globalApplication.info("webview2: render recovery probe completed",
+					"window", w.parent.id, "episode", episode, "navigationId", navID,
+					"hresult", fmt.Sprintf("0x%08x", uint32(errorCode)),
+					"pong", isRenderPongResult(result),
+					"controllerCurrent", current,
+					"accepted", accepted)
+				if accepted {
+					w.renderNavigationCommitted()
+					w.resetWebviewRecoveryBudget()
+				}
+			})
+			dispatch = renderErrorCode(err)
 		}
-		if accepted {
-			w.renderNavigationCommitted()
-			w.resetWebviewRecoveryBudget()
-		}
-	})
-	if r.milestones.claim(episode, renderMilestoneProbeDispatched) {
-		globalApplication.info("webview2: render recovery probe sent",
-			"window", w.parent.id, "episode", episode, "navigationId", navID,
-			"result", renderResultCode(err))
 	}
+	globalApplication.info("webview2: render recovery probe dispatch",
+		"window", w.parent.id, "episode", episode, "dispatch", dispatch,
+		"navigationId", navID, "navigationStarted", navID != 0,
+		"navigationFailed", r.recoveryNavFailed)
 }
 
 // endRenderRecovery closes the current episode, cancelling its navigate
@@ -578,15 +539,12 @@ func (w *windowsWebviewWindow) paintRenderRecoveryIndicator() bool {
 	w32.SetBkMode(hdc, w32.TRANSPARENT)
 	w32.SetTextColor(hdc, indicatorTextColour(col))
 	text := w32.MustStringToUTF16(renderRecoveryIndicatorText)
-	w32.DrawText(hdc, text, -1, rc, w32.DT_CENTER|w32.DT_VCENTER|w32.DT_SINGLELINE|w32.DT_NOPREFIX)
+	drawn := w32.DrawText(hdc, text, -1, rc, w32.DT_CENTER|w32.DT_VCENTER|w32.DT_SINGLELINE|w32.DT_NOPREFIX)
 	if w.renderRecovery.indicatorPaintedNow() {
-		// A child window still present here (the WebView2 HWND, if Close
-		// has not taken it down yet) would cover what was just painted.
-		globalApplication.info("webview2: rebuild indicator painted",
-			"window", w.parent.id,
-			"childWindowPresent", w32.GetWindow(w.hwnd, w32.GW_CHILD) != 0,
-			"clientWidth", rc.Right-rc.Left,
-			"clientHeight", rc.Bottom-rc.Top)
+		// What was attempted, not what is on screen: DrawText returns the
+		// text height, or 0 when it failed.
+		globalApplication.info("webview2: rebuild indicator paint attempted",
+			"window", w.parent.id, "drawTextResult", drawn)
 	}
 	return true
 }

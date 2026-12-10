@@ -1070,36 +1070,6 @@ func TestPostRebuildNavigationTrackingHandlesSupersededAndChainedFailures(t *tes
 
 // --- Diagnostics -------------------------------------------------------------
 
-func TestRenderMilestoneLogOncePerEpisode(t *testing.T) {
-	var l renderMilestoneLog
-	if l.claim(0, renderMilestoneNavigate) {
-		t.Fatal("claimed a milestone for episode 0, which is never a real episode")
-	}
-	if !l.claim(1, renderMilestoneNavigate) {
-		t.Fatal("first navigate milestone of episode 1 refused")
-	}
-	if l.claim(1, renderMilestoneNavigate) {
-		t.Fatal("navigate milestone logged twice in episode 1")
-	}
-	if !l.claim(1, renderMilestoneProbeCompleted) {
-		t.Fatal("a different milestone in the same episode was refused")
-	}
-	if !l.claim(2, renderMilestoneNavigate) {
-		t.Fatal("navigate milestone refused for a new episode")
-	}
-	if l.claim(2, renderMilestoneNavigate) {
-		t.Fatal("navigate milestone logged twice in episode 2")
-	}
-	// A late probe completion from episode 1 is not logged, and does not
-	// reset what episode 2 has already logged.
-	if l.claim(1, renderMilestoneProbeCompleted) {
-		t.Fatal("milestone claimed for an earlier episode")
-	}
-	if l.claim(2, renderMilestoneNavigate) {
-		t.Fatal("a late earlier-episode claim reset the current episode")
-	}
-}
-
 func TestRenderWatchStateSnapshot(t *testing.T) {
 	var r renderRecoveryState
 	t0 := time.Date(2026, 8, 7, 12, 0, 0, 0, time.UTC)
@@ -1152,32 +1122,5 @@ func TestRenderWatchStateIndicatorPaintedPerRebuildAttempt(t *testing.T) {
 	r.rebuildStarted()
 	if !r.indicatorPaintedNow() {
 		t.Fatal("first paint of a retried attempt was not reported as first")
-	}
-}
-
-func TestRenderWatchStateNavigationStartedReportsEpisodeNavigations(t *testing.T) {
-	h := newRenderWatchHarness(t)
-	if h.r.navigationStarted(5) {
-		t.Fatal("an ordinary navigation outside recovery was reported as a recovery navigation")
-	}
-	if _, opened := h.r.beginEpisode(); !opened {
-		t.Fatal("episode did not open")
-	}
-	h.r.expectRecoveryNavigation()
-	if h.r.navigationStarted(0) {
-		t.Fatal("a navigation without an id was reported")
-	}
-	if !h.r.navigationStarted(6) {
-		t.Fatal("the recovery re-navigation was not reported")
-	}
-	// The boot navigation of a rebuilt controller is tracked but belongs to no
-	// episode: the episode closed when the controller was replaced.
-	h.r.endEpisode(h.now)
-	h.r.rebuildStarted()
-	if h.r.navigationStarted(7) {
-		t.Fatal("a rebuild boot navigation was reported as an episode navigation")
-	}
-	if h.r.recoveryNavID != 7 {
-		t.Fatalf("rebuild boot navigation not tracked: recoveryNavID = %d", h.r.recoveryNavID)
 	}
 }

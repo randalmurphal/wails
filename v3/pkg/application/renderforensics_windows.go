@@ -78,6 +78,7 @@ type renderHangCapture struct {
 	runtimeVersion string
 	browserPID     uint32
 	processes      []renderForensicsProcess
+	targets        []renderForensicsProcess
 	captureError   string
 	state          *renderHangState
 }
@@ -112,9 +113,10 @@ func (w *windowsWebviewWindow) captureRenderHang(episode uint64, reason string) 
 		if !w.chromium.IsReady() {
 			capture.captureError = "browser process id unavailable: the controller is not ready"
 		} else if pid, err := w.chromium.BrowserProcessID(); err != nil {
-			capture.captureError = "browser process id unavailable: " + renderErrorCode(err)
+			capture.captureError = "browser process id unavailable: " + err.Error()
 		} else {
 			capture.browserPID = pid
+			w.renderForensics.browserPID = pid
 		}
 		// The process snapshot hangs off the environment, not the controller,
 		// so it is readable even on the not-ready path above.
@@ -123,21 +125,21 @@ func (w *windowsWebviewWindow) captureRenderHang(episode uint64, reason string) 
 			// Old runtime, or no environment yet. Degrade: the breadcrumb
 			// still records the episode, there is just nothing safe to dump.
 			capture.captureError = appendCaptureError(capture.captureError,
-				"process enumeration unavailable: "+renderErrorCode(err))
+				"process enumeration unavailable: "+err.Error())
 		} else {
 			capture.processes = renderProcessesFromEdge(infos)
 		}
 	}
 
-	targets := renderDumpTargets(capture.processes, capture.browserPID)
-	if len(targets) == 0 {
+	capture.targets = renderDumpTargets(capture.processes, capture.browserPID)
+	if len(capture.targets) == 0 {
 		globalApplication.error(
 			"webview2: render-hang forensics for window %v episode %d found no process to dump (%s); writing a breadcrumb only",
 			w.parent.id, episode, capture.captureError)
 	} else {
 		globalApplication.error(
 			"webview2: capturing render-hang forensics for window %v episode %d; dumping %s",
-			w.parent.id, episode, renderProcessSummary(targets))
+			w.parent.id, episode, renderProcessSummary(capture.targets))
 	}
 
 	go func() {
@@ -217,7 +219,6 @@ func runRenderHangCapture(capture renderHangCapture) {
 	// One stamp for every dump of this capture: it is what retention groups
 	// a capture's files by.
 	now := time.Now().UTC()
-	targets := renderDumpTargets(capture.processes, capture.browserPID)
 
 	appendRenderBreadcrumb(capture.dir, renderForensicsRecord{
 		Timestamp:       now.Format(time.RFC3339Nano),
@@ -228,12 +229,12 @@ func runRenderHangCapture(capture renderHangCapture) {
 		RuntimeVersion:  capture.runtimeVersion,
 		BrowserPID:      capture.browserPID,
 		Processes:       renderProcessSummary(capture.processes),
-		DumpTargets:     renderPIDList(targets),
+		DumpTargets:     renderPIDList(capture.targets),
 		Error:           capture.captureError,
 		renderHangState: capture.state,
 	})
 
-	for _, target := range targets {
+	for _, target := range capture.targets {
 		if !renderForensicsPIDs.claim(target.PID, time.Now()) {
 			globalApplication.debug("webview2: skipping duplicate concurrent render-hang minidump",
 				"pid", target.PID, "window", capture.window, "episode", capture.episode)
@@ -329,7 +330,7 @@ func writeRenderMiniDump(dir string, now time.Time, kind string, pid uint32) (st
 func appendRenderBreadcrumb(dir string, record renderForensicsRecord) {
 	line, err := renderForensicsLine(record)
 	if err != nil {
-		globalApplication.error("webview2: could not encode a render-hang breadcrumb")
+		globalApplication.error("webview2: could not encode a render-hang breadcrumb: %v", err)
 		return
 	}
 	path := filepath.Join(dir, renderForensicsBreadcrumbFile)
@@ -375,8 +376,6 @@ func trimRenderBreadcrumbFile(path string) {
 		globalApplication.error("webview2: could not trim the render-hang breadcrumb log (error %s)", renderErrorCode(err))
 		return
 	}
-	globalApplication.info("webview2: trimmed the render-hang breadcrumb log",
-		"was", info.Size(), "now", len(trimmed))
 }
 
 // evictOldRenderDumps enforces the dump retention bound, counted in captures.
@@ -391,18 +390,13 @@ func evictOldRenderDumps(dir string) {
 		globalApplication.error("webview2: could not list the render-hang forensics directory (error %s)", renderErrorCode(err))
 		return
 	}
-	files := make([]renderDumpFile, 0, len(entries))
+	var names []string
 	for _, entry := range entries {
-		if entry.IsDir() || !isRenderDumpFile(entry.Name()) {
-			continue
+		if !entry.IsDir() && isRenderDumpFile(entry.Name()) {
+			names = append(names, entry.Name())
 		}
-		info, err := entry.Info()
-		if err != nil {
-			continue
-		}
-		files = append(files, renderDumpFile{Name: entry.Name(), ModTime: info.ModTime()})
 	}
-	for _, name := range renderDumpsToEvict(files, renderForensicsEpisodeKeep) {
+	for _, name := range renderDumpsToEvict(names, renderForensicsDumpKeep) {
 		if err := os.Remove(filepath.Join(dir, name)); err != nil {
 			globalApplication.error("webview2: could not delete the old render-hang dump %s (error %s)", name, renderErrorCode(err))
 			continue
@@ -411,72 +405,60 @@ func evictOldRenderDumps(dir string) {
 	}
 }
 
-// oldBrowserProcess follows the browser process of a controller that a
-// rebuild is about to close, so the rebuild can log whether that process had
-// exited when the replacement environment was requested on the same user
-// data folder. Diagnostic only: it holds a SYNCHRONIZE handle, which keeps
-// the pid from being reused while it is held but does not keep the process
-// running, and it never waits.
+// oldBrowserProcess observes, for one rebuild attempt, the browser process
+// the hang capture recorded, so the attempt can log whether that process had
+// exited before setup and when setup returned. It makes no WebView2 call,
+// never waits, and holds a SYNCHRONIZE handle that keeps the pid from being
+// reused while it is open.
 type oldBrowserProcess struct {
-	pid      uint32
-	handle   windows.Handle
-	failure  string
-	closedAt time.Time
+	pid     uint32
+	handle  windows.Handle
+	failure string
 }
 
-// watchOldBrowserProcess opens the browser process of chromium. Main thread
-// only, before chromium.Close: BrowserProcessId is a property read that is
-// only safe once the controller is ready.
-func watchOldBrowserProcess(chromium *edge.Chromium) *oldBrowserProcess {
-	watch := &oldBrowserProcess{closedAt: time.Now()}
-	if chromium == nil || !chromium.IsReady() {
-		watch.failure = "controller not ready"
-		return watch
+// observeOldBrowserProcess opens pid. A zero pid (no hang capture read one)
+// observes nothing.
+func observeOldBrowserProcess(pid uint32) *oldBrowserProcess {
+	o := &oldBrowserProcess{pid: pid}
+	if pid == 0 {
+		return o
 	}
-	pid, err := chromium.BrowserProcessID()
-	if err != nil {
-		watch.failure = "BrowserProcessId " + renderErrorCode(err)
-		return watch
-	}
-	watch.pid = pid
 	handle, err := windows.OpenProcess(windows.SYNCHRONIZE|windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
 	if err != nil {
-		watch.failure = "OpenProcess " + renderErrorCode(err)
-		return watch
+		o.failure = "unknown OpenProcess " + renderErrorCode(err)
+		return o
 	}
-	watch.handle = handle
-	return watch
+	o.handle = handle
+	return o
 }
 
-// log records whether the old browser process has exited, at stage.
-func (o *oldBrowserProcess) log(w *windowsWebviewWindow, stage string) {
-	attrs := []any{
-		"window", w.parent.id,
-		"lastEpisode", w.renderRecovery.episode,
-		"stage", stage,
-		"oldBrowserPid", o.pid,
-		"sinceCloseMs", time.Since(o.closedAt).Milliseconds(),
-	}
+// state samples the process without waiting: "running", "exited <code>",
+// "unknown <step> <error>", or "not observed".
+func (o *oldBrowserProcess) state() string {
 	switch {
+	case o.pid == 0:
+		return "not observed"
 	case o.handle == 0:
-		attrs = append(attrs, "exited", "unknown", "error", o.failure)
-	default:
-		event, _ := windows.WaitForSingleObject(o.handle, 0)
-		exited := event == windows.WAIT_OBJECT_0
-		attrs = append(attrs, "exited", exited)
-		if exited {
-			var code uint32
-			if windows.GetExitCodeProcess(o.handle, &code) == nil {
-				attrs = append(attrs, "exitCode", fmt.Sprintf("0x%08x", code))
-			}
-		}
+		return o.failure
 	}
-	globalApplication.info("webview2: old browser process state", attrs...)
+	event, err := windows.WaitForSingleObject(o.handle, 0)
+	switch {
+	case err != nil:
+		return "unknown WaitForSingleObject " + renderErrorCode(err)
+	case event == uint32(windows.WAIT_TIMEOUT):
+		return "running"
+	case event != windows.WAIT_OBJECT_0:
+		return fmt.Sprintf("unknown wait result 0x%08x", event)
+	}
+	var code uint32
+	if err := windows.GetExitCodeProcess(o.handle, &code); err != nil {
+		return "exited, code unknown " + renderErrorCode(err)
+	}
+	return fmt.Sprintf("exited 0x%08x", code)
 }
 
 func (o *oldBrowserProcess) close() {
 	if o.handle != 0 {
 		_ = windows.CloseHandle(o.handle)
-		o.handle = 0
 	}
 }

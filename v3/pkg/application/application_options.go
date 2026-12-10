@@ -345,7 +345,7 @@ type WindowsOptions struct {
 	//     same <utc> stamp. The dumps of the 3 most recent hangs are
 	//     retained; older hangs' dumps are deleted as new ones land.
 	//   - render-hang-breadcrumbs.jsonl: an append-only flat-JSON log of the
-	//     hang (with a snapshot of the watchdog, window and WebView2 state),
+	//     hang (with a snapshot of the watchdog and host window state),
 	//     the dump attempts and the episode's outcome. It holds numbers,
 	//     flags and file names only. Capped at 256KB, oldest records dropped
 	//     first.
