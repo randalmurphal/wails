@@ -551,6 +551,7 @@ var (
 	procGetForegroundWindow              = testUser32.NewProc("GetForegroundWindow")
 	procAllowSetForegroundWindow         = testUser32.NewProc("AllowSetForegroundWindow")
 	procShowWindow                       = testUser32.NewProc("ShowWindow")
+	procGetQueueStatus                   = testUser32.NewProc("GetQueueStatus")
 	cfUnicodeText                uintptr = 13
 )
 
@@ -581,7 +582,10 @@ func TestStallHelperWindowProcess(t *testing.T) {
 	case "focus":
 		_, _, _ = procShowWindow.Call(uintptr(hwnd), 5) // SW_SHOW
 		set, _, _ := procSetForegroundWindow.Call(uintptr(hwnd))
-		detail = fmt.Sprintf("setForeground=%d", set)
+		// While it holds the foreground, let the host take it back: a
+		// runner has no user input to unlock the foreground otherwise.
+		allow, _, _ := procAllowSetForegroundWindow.Call(uintptr(^uint32(0))) // ASFW_ANY
+		detail = fmt.Sprintf("setForeground=%d allowAny=%d", set, allow)
 	}
 	// Let creation and activation settle, then stop pumping for good.
 	deadline := time.Now().Add(300 * time.Millisecond)
@@ -595,13 +599,60 @@ func TestStallHelperWindowProcess(t *testing.T) {
 	}
 	foreground, _, _ := procGetForegroundWindow.Call()
 	fmt.Printf("READY hwnd=%d foreground=%v %s\n", hwnd, foreground == uintptr(hwnd), detail)
-	_, _ = io.Copy(io.Discard, os.Stdin)
-	os.Exit(0)
+	go func() {
+		_, _ = io.Copy(io.Discard, os.Stdin)
+		os.Exit(0)
+	}()
+	// Stop pumping, but report what reaches the queue. GetQueueStatus only
+	// reads the queue's state and dispatches nothing, so a sent message stays
+	// pending and its sender keeps waiting. The low word is what is in the
+	// queue now; 0x40 is QS_SENDMESSAGE.
+	last := uintptr(1 << 31)
+	for {
+		status, _, _ := procGetQueueStatus.Call(0x4FF) // QS_ALLINPUT
+		if current := status & 0xFFFF; current != last {
+			last = current
+			fmt.Printf("QUEUE %d 0x%04x\n", time.Now().UnixNano(), current)
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
 }
 
 type stallHelper struct {
 	hwnd uintptr
 	line string
+
+	mu    sync.Mutex
+	queue []helperQueueState // what the hung window's queue held, in order
+}
+
+type helperQueueState struct {
+	at     time.Time
+	status uint64
+}
+
+// sentSince returns when the hung window first had a sent message pending
+// at or after since.
+func (h *stallHelper) sentSince(since time.Time) (time.Time, bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for _, q := range h.queue {
+		if !q.at.Before(since) && q.status&0x40 != 0 {
+			return q.at, true
+		}
+	}
+	return time.Time{}, false
+}
+
+// queueSummary lists the queue states the hung window reported.
+func (h *stallHelper) queueSummary() string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	var parts []string
+	for _, q := range h.queue {
+		parts = append(parts, fmt.Sprintf("%s:0x%04x", q.at.Format("15:04:05.000"), q.status))
+	}
+	return strings.Join(parts, " ")
 }
 
 // startStallHelper starts the hung peer window and returns once it reports.
@@ -633,33 +684,42 @@ func startStallHelper(t *testing.T, mode string) *stallHelper {
 			<-exited
 		}
 	})
-	lines := make(chan string, 16)
+	h := &stallHelper{}
+	ready := make(chan struct{})
 	go func() {
 		scanner := bufio.NewScanner(stdout)
 		for scanner.Scan() {
-			lines <- scanner.Text()
+			line := scanner.Text()
+			var nanos int64
+			var status uint64
+			switch {
+			case strings.HasPrefix(line, "READY "):
+				h.mu.Lock()
+				h.line = line
+				_, _ = fmt.Sscanf(line, "READY hwnd=%d", &h.hwnd)
+				h.mu.Unlock()
+				close(ready)
+			case strings.HasPrefix(line, "QUEUE "):
+				if _, err := fmt.Sscanf(line, "QUEUE %d 0x%x", &nanos, &status); err == nil {
+					h.mu.Lock()
+					h.queue = append(h.queue, helperQueueState{time.Unix(0, nanos), status})
+					h.mu.Unlock()
+				}
+			}
 		}
-		close(lines)
 		_ = cmd.Wait()
 		close(exited)
 	}()
-	timeout := time.After(30 * time.Second)
-	for {
-		select {
-		case line, ok := <-lines:
-			if !ok {
-				t.Fatal("the helper window process exited before it reported")
-			}
-			if strings.HasPrefix(line, "READY ") {
-				h := &stallHelper{line: line}
-				_, _ = fmt.Sscanf(line, "READY hwnd=%d", &h.hwnd)
-				t.Logf("HELPER %s pid=%d %s", mode, cmd.Process.Pid, line)
-				return h
-			}
-		case <-timeout:
-			t.Fatal("the helper window process did not report within 30s")
-		}
+	select {
+	case <-ready:
+		t.Logf("HELPER %s pid=%d %s", mode, cmd.Process.Pid, h.line)
+		return h
+	case <-exited:
+		t.Fatal("the helper window process exited before it reported")
+	case <-time.After(30 * time.Second):
+		t.Fatal("the helper window process did not report within 30s")
 	}
+	return nil
 }
 
 // showHost shows the host window and moves focus into the page, which a
@@ -703,45 +763,109 @@ func TestStallProvocation(t *testing.T) {
 }
 
 // provokeHungClipboard: a hung window owns the clipboard with delayed
-// rendering, and the page reads the clipboard. The browser asks the owner to
-// render the data with a sent message, and waits on it.
+// rendering, and the page reads the clipboard. Reading delayed-render data
+// makes Windows send the owner WM_RENDERFORMAT and wait for it. The page needs
+// focus to read, so focus is emulated over DevTools rather than taken from the
+// desktop. Each read reports how it ended, and the hung window reports
+// whether a sent message reached it.
 func provokeHungClipboard(t *testing.T, d *stallDetector) {
 	helper := startStallHelper(t, "clipboard")
+	w := d.l.w
+	emulation := "pending"
+	if err := w.chromium.CallDevTools("Emulation.setFocusEmulationEnabled", `{"enabled":true}`, func(_ string, err error) {
+		emulation = "enabled"
+		if err != nil {
+			emulation = "failed: " + err.Error()
+		}
+	}); err != nil {
+		emulation = "not sent: " + err.Error()
+	}
+	if d.pumpFor(time.Second) {
+		d.report("hung-peer-clipboard", 0, d.investigate(), "")
+		return
+	}
 	showHost(d)
-	const read = `navigator.clipboard.readText().then(() => 0, () => 0); document.execCommand("paste"); 0`
-	signature, iterations := "no stall", 0
+	const read = `(() => {
+		const s = window.probeClipboard = {state: "pending", started: performance.now()};
+		navigator.clipboard.readText().then(
+			text => Object.assign(s, {state: "resolved", length: text.length, ms: Math.round(performance.now() - s.started)}),
+			e => Object.assign(s, {state: "rejected", error: e.name + ": " + e.message, ms: Math.round(performance.now() - s.started)}));
+		return document.hasFocus();
+	})()`
+	signature, iterations, reached := "no stall", 0, 0
 	for ; iterations < 10; iterations++ {
-		_ = d.l.w.chromium.EvalWithCompletion(read, func(uintptr, string) {})
+		readAt := time.Now()
+		focused, state := "", ""
+		_ = w.chromium.EvalWithCompletion(read, func(_ uintptr, result string) { focused = result })
 		if d.pumpFor(5 * time.Second) {
 			signature = d.investigate()
 			break
 		}
+		_ = w.chromium.EvalWithCompletion(`JSON.stringify(window.probeClipboard)`, func(_ uintptr, result string) { state = result })
+		if d.pumpFor(time.Second) {
+			signature = d.investigate()
+			break
+		}
+		sentAt, sent := helper.sentSince(readAt)
+		if sent {
+			reached++
+		}
+		t.Logf("CLIPBOARD_READ iteration=%d pageFocused=%s read=%s hungWindowGotSentMessage=%v after=%s",
+			iterations, focused, state, sent, sentAt.Sub(readAt).Round(time.Millisecond))
 	}
-	d.report("hung-peer-clipboard", iterations, signature, helper.line)
+	d.report("hung-peer-clipboard", iterations, signature, fmt.Sprintf("focusEmulation=%s readsThatReachedTheHungWindow=%d %s queue=[%s]",
+		emulation, reached, helper.line, helper.queueSummary()))
 }
 
 // provokeHungFocus: a hung window holds the foreground, and the host keeps
-// taking it back and moving focus into the page, so focus and activation
-// changes involve the hung window's thread.
+// taking it back and moving focus into the page, then handing it back, so
+// activation and focus changes involve the hung window's thread. Each round
+// records whether the host really became the foreground, whether the page
+// got focus, and whether a sent message reached the hung window.
 func provokeHungFocus(t *testing.T, d *stallDetector) {
 	helper := startStallHelper(t, "focus")
+	w := d.l.w
+	foreground := func() uintptr { fg, _, _ := procGetForegroundWindow.Call(); return fg }
 	signature, iterations := "no stall", 0
+	hostForeground, pageFocused, helperForeground, sentRounds := 0, 0, 0, 0
 	for ; iterations < 50; iterations++ {
+		roundAt := time.Now()
 		showHost(d)
 		if d.pumpFor(300 * time.Millisecond) {
 			signature = d.investigate()
 			break
 		}
+		focused := ""
+		_ = w.chromium.EvalWithCompletion(`document.hasFocus()`, func(_ uintptr, result string) { focused = result })
+		if d.pumpFor(200 * time.Millisecond) {
+			signature = d.investigate()
+			break
+		}
+		host := foreground() == uintptr(w.hwnd)
 		_, _, _ = procSetForegroundWindow.Call(helper.hwnd)
 		if d.pumpFor(300 * time.Millisecond) {
 			signature = d.investigate()
 			break
 		}
+		back := foreground() == helper.hwnd
+		_, sent := helper.sentSince(roundAt)
+		for _, hit := range []struct {
+			ok    bool
+			count *int
+		}{{host, &hostForeground}, {focused == "true", &pageFocused}, {back, &helperForeground}, {sent, &sentRounds}} {
+			if hit.ok {
+				*hit.count++
+			}
+		}
+		if iterations < 3 {
+			t.Logf("FOCUS_ROUND %d hostForeground=%v pageFocused=%s helperForegroundAgain=%v hungWindowGotSentMessage=%v", iterations, host, focused, back, sent)
+		}
 	}
 	if signature == "no stall" && d.pumpFor(5*time.Second) {
 		signature = d.investigate()
 	}
-	d.report("hung-peer-focus", iterations, signature, helper.line)
+	d.report("hung-peer-focus", iterations, signature, fmt.Sprintf("hostForeground=%d pageFocused=%d helperForegroundAgain=%d roundsWithASentMessage=%d %s queue=[%s]",
+		hostForeground, pageFocused, helperForeground, sentRounds, helper.line, helper.queueSummary()))
 }
 
 // provokeLifecycleRace: minimize and restore in a tight loop so Hide,
