@@ -209,6 +209,12 @@ type renderRecoveryState struct {
 	recoveryNavID       uint64
 	recoveryNavFailed   bool
 
+	// closedEpisode and closedEpisodeNavigated keep whether the last closed
+	// episode's re-navigation started. The deadline's report can reach the
+	// UI thread after the browser-exited event already closed the episode.
+	closedEpisode          uint64
+	closedEpisodeNavigated bool
+
 	// rebuildInFlight spans a controller rebuild: set when rebuildWebView is
 	// entered, cleared by a successful navigation into the replacement
 	// controller or when recovery gives up / stops. It drives the host's GDI
@@ -643,6 +649,15 @@ func (r *renderRecoveryState) navigationStarted(navID uint64) {
 	r.recoveryNavFailed = false
 }
 
+// episodeNavigated reports whether episode's re-navigation started, whether
+// the episode is still open or is the one that closed last.
+func (r *renderRecoveryState) episodeNavigated(episode uint64) bool {
+	if r.active && r.episode == episode {
+		return r.recoveryNavID != 0
+	}
+	return r.closedEpisode == episode && r.closedEpisodeNavigated
+}
+
 // hasFailedRebuildNavigation reports whether the replacement controller's
 // latest boot navigation ended in failure and has neither been superseded by a
 // newer navigation nor succeeded.
@@ -783,6 +798,7 @@ func (r *renderRecoveryState) endEpisode(now time.Time) bool {
 	r.termination.disarm(r.episode)
 	r.stopNavigateTimer()
 	r.stopRecoveryProbeTimer()
+	r.closedEpisode, r.closedEpisodeNavigated = r.episode, r.recoveryNavID != 0
 	r.active = false
 	r.awaitingRecoveryNav = false
 	r.recoveryNavID = 0

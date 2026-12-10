@@ -1122,3 +1122,33 @@ func TestRenderWatchStateIndicatorPaintedPerRebuildAttempt(t *testing.T) {
 		t.Fatal("first paint of a retried attempt was not reported as first")
 	}
 }
+
+// The deadline's report can reach the UI thread after the browser-exited
+// event already closed the episode; it must still see whether that episode's
+// re-navigation started.
+func TestEpisodeNavigatedSurvivesTheEpisodeClosing(t *testing.T) {
+	h := newRenderWatchHarness(t)
+	first, _ := h.r.beginEpisode()
+	h.r.expectRecoveryNavigation()
+	if h.r.episodeNavigated(first) {
+		t.Fatal("reported a re-navigation before NavigationStarting")
+	}
+	h.r.navigationStarted(7)
+	if !h.r.episodeNavigated(first) {
+		t.Fatal("open episode: re-navigation started but not reported")
+	}
+	h.r.endEpisode(h.now)
+	if !h.r.episodeNavigated(first) {
+		t.Fatal("closed episode: lost that its re-navigation started")
+	}
+
+	second, _ := h.r.beginEpisode()
+	h.r.expectRecoveryNavigation()
+	h.r.endEpisode(h.now)
+	if h.r.episodeNavigated(second) {
+		t.Fatal("closed episode whose re-navigation never started reported as started")
+	}
+	if h.r.episodeNavigated(first) {
+		t.Fatal("only the last closed episode is remembered, but an older one still reported")
+	}
+}

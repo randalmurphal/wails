@@ -464,7 +464,7 @@ func (w *windowsWebviewWindow) endRenderRecovery(reason string) {
 // renderBrowserTermination.standDownReasonAt).
 func (w *windowsWebviewWindow) renderTerminationFinished(result renderTerminationResult) {
 	r := &w.renderRecovery
-	navigationStarted := r.active && r.episode == result.episode && r.recoveryNavID != 0
+	navigationStarted := r.episodeNavigated(result.episode)
 	globalApplication.info("webview2: render recovery re-navigation did not recover the page",
 		"window", w.parent.id, "episode", result.episode, "navigationStarted", navigationStarted,
 		"outcome", result.outcome.String(), "browserPid", result.pid, "error", renderErrorCode(result.err))

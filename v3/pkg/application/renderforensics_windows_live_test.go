@@ -1311,7 +1311,16 @@ func (c *liveRecoveryCase) awaitRecovery(t *testing.T, old *edge.Chromium, pid u
 	if deadline.attrs["outcome"] != renderTerminationDead.String() {
 		t.Fatalf("the deadline did not terminate browser %d: %v", pid, deadline.attrs)
 	}
+	// The browser-exited event can reach the UI thread and start the rebuild
+	// before the deadline goroutine logs, so the termination happened no
+	// later than the first watchdog rebuild that started around the deadline.
 	terminatedAt := deadline.at
+	for _, line := range c.l.logs.lines(logRebuilding) {
+		if line.attrs["reason"] == renderWatchdogRebuildReason && line.at.Before(terminatedAt) &&
+			line.at.After(deadline.at.Add(-renderTerminationExitBound)) {
+			terminatedAt = line.at
+		}
+	}
 	reopened := func() bool {
 		for _, e := range c.pages.snapshot() {
 			if e.what == "opened" && e.at.After(terminatedAt) {
@@ -1332,7 +1341,7 @@ func (c *liveRecoveryCase) awaitRecovery(t *testing.T, old *edge.Chromium, pid u
 		t.Logf("RECOVERED on browser %d, %s after the termination", newBrowser, time.Since(terminatedAt).Round(time.Millisecond))
 	}
 	for _, line := range c.l.logs.lines(logRebuilding) {
-		if line.at.After(terminatedAt) && line.attrs["reason"] != renderWatchdogRebuildReason {
+		if !line.at.Before(terminatedAt) && line.attrs["reason"] != renderWatchdogRebuildReason {
 			t.Errorf("a rebuild after the termination gave reason %q, want %q", line.attrs["reason"], renderWatchdogRebuildReason)
 		}
 	}
