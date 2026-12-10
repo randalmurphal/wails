@@ -93,6 +93,7 @@ func (w *windowsWebviewWindow) setWebviewSuspended(suspended bool) {
 // first-navigation stand-down, so the tick is re-armed at the short interval.
 func (w *windowsWebviewWindow) renderNavigationCommitted() {
 	w.endRenderRecovery("navigation completed")
+	w.holdRenderBrowserProcess()
 	if w.renderRecovery.navigationCommitted(time.Now()) {
 		// The rebuilt controller has content: take the indicator down.
 		globalApplication.info("webview2: controller rebuild completed", "window", w.parent.id)
@@ -228,7 +229,7 @@ func (w *windowsWebviewWindow) renderPingTick(cycle uint64) {
 		}
 	case renderTickRecover:
 		w.beginRenderRecovery(w.chromium, fmt.Sprintf(
-			"renderer ran no script for %s (%d consecutive liveness pings unanswered)",
+			"WebView2 ran no script for %s (%d consecutive liveness pings unanswered)",
 			outcome.silent.Round(time.Second), outcome.missed))
 	case renderTickPing:
 		w.sendRenderPing()
@@ -287,7 +288,11 @@ func (w *windowsWebviewWindow) renderPongReceived(sent uint64, errorCode uintptr
 		w.renderNonPongReceived(sent)
 		return
 	}
-	r.recordPong(sent, time.Now())
+	if r.recordPong(sent, time.Now()) && r.active {
+		// Proof of life during an episode cancels its pending termination.
+		w.endRenderRecovery("renderer answered a liveness ping")
+		w.restartRenderPingTimer()
+	}
 }
 
 // renderNonPongReceived applies a completion for the ping carrying sent that
@@ -315,9 +320,10 @@ func (w *windowsWebviewWindow) renderNonPongReceived(sent uint64) {
 // The episode re-navigates to the last host-requested URL and gives it
 // renderRecoveryNavigateDeadline to commit. A renderer whose main thread
 // still pumps IPC recovers there: the navigation commits, navigationCompleted
-// closes the episode, and the page's state is the only thing lost. A wedged
-// main thread never picks the navigation up, and the deadline escalates to a
-// controller rebuild, which reaps the hung process tree.
+// closes the episode, and the page's state is the only thing lost. Otherwise
+// the deadline terminates the WebView2 browser process (renderwatch_terminate.go)
+// and the controller is rebuilt on a fresh one; every window sharing that
+// user data folder reloads.
 //
 // Main thread only.
 func (w *windowsWebviewWindow) beginRenderRecovery(origin *edge.Chromium, reason string) {
@@ -353,29 +359,32 @@ func (w *windowsWebviewWindow) beginRenderRecovery(origin *edge.Chromium, reason
 	globalApplication.error("webview2: render recovery episode %d started for window %v (attempt %d of %d): %s",
 		episode, w.parent.id, w.webviewRecoveryAttempts, maxWebviewRecoveryAttempts, reason)
 
-	// Before anything below: every path out of here ends, sooner or later, in
-	// rebuildWebView closing the controller and reaping the WebView2 process
-	// tree. Capture forensics while the stuck renderer process is still alive
-	// and dumpable; COM enumeration is synchronous and the dumps run on a
-	// goroutine so recovery is not delayed.
+	// The deadline is armed before anything else here can block, and it
+	// terminates the browser from the timer's own goroutine: it needs neither
+	// this thread nor any WebView2 call.
+	generation := r.termination.arm(episode)
+	r.navigateTimer = time.AfterFunc(renderRecoveryNavigateDeadline, func() {
+		result := r.termination.expire(generation, episode, time.Now())
+		if result.outcome == renderTerminationStale {
+			return
+		}
+		globalApplication.info("webview2: render recovery deadline passed",
+			"window", w.parent.id, "episode", episode, "outcome", result.outcome.String(),
+			"browserPid", result.pid, "error", renderErrorCode(result.err))
+		InvokeAsync(func() { w.renderTerminationFinished(result) })
+	})
+
+	// Capture forensics while the stuck processes are still alive and
+	// dumpable; the dumps run on a goroutine.
 	w.captureRenderHang(episode, reason)
 
-	if w.chromium == nil || !w.chromium.IsReady() {
-		globalApplication.error(
-			"webview2: render recovery episode %d for window %v found no ready controller; rebuilding",
-			episode, w.parent.id)
-		w.rebuildWebViewWithReason("renderer unresponsive before the controller was ready")
-		return
-	}
 	url := w.lastNavigatedURL
-	if url == "" {
+	if w.chromium == nil || !w.chromium.IsReady() || url == "" {
 		globalApplication.error(
-			"webview2: render recovery episode %d for window %v has no recorded URL to re-navigate to; rebuilding",
+			"webview2: render recovery episode %d for window %v cannot re-navigate (no ready controller or no recorded URL); waiting for the deadline",
 			episode, w.parent.id)
-		w.rebuildWebViewWithReason("renderer unresponsive with no recorded URL")
 		return
 	}
-
 	navController := w.chromium
 	r.expectRecoveryNavigation()
 	navErr := navController.NavigateWithError(url)
@@ -387,9 +396,6 @@ func (w *windowsWebviewWindow) beginRenderRecovery(origin *edge.Chromium, reason
 	w.setWebviewSuspended(false)
 	r.recoveryProbeTimer = time.AfterFunc(renderRecoveryProbeDelay, func() {
 		InvokeAsync(func() { w.sendRenderRecoveryProbe(episode, navController) })
-	})
-	r.navigateTimer = time.AfterFunc(renderRecoveryNavigateDeadline, func() {
-		InvokeAsync(func() { w.renderRecoveryDeadlineExpired(episode, navController) })
 	})
 }
 
@@ -451,40 +457,77 @@ func (w *windowsWebviewWindow) endRenderRecovery(reason string) {
 	w.recordRenderEpisodeClosed(w.renderRecovery.episode, reason)
 }
 
-// renderRecoveryDeadlineExpired escalates an episode whose re-navigation
-// never committed. Re-checks the episode state and controller identity on the
-// main thread: the deadline can already have been cancelled, or the controller
-// replaced, while this callback was in flight.
-func (w *windowsWebviewWindow) renderRecoveryDeadlineExpired(episode uint64, origin *edge.Chromium) {
-	if w.isWindowTearingDown() {
-		return
-	}
-	if origin != nil && w.chromium != origin {
-		return
-	}
-	if !w.renderRecovery.acceptNavigateDeadline(episode) {
-		globalApplication.debug("webview2: render recovery deadline fired for a closed episode",
-			"window", w.parent.id, "episode", episode)
-		return
-	}
-	if w.webviewRecoveryPending {
-		// Another serialized recovery callback is currently in flight; keep
-		// this episode's escalation deadline alive by re-arming briefly rather
-		// than stranding the episode active with no timer.
-		w.renderRecovery.stopNavigateTimer()
-		w.renderRecovery.navigateTimer = time.AfterFunc(500*time.Millisecond, func() {
-			InvokeAsync(func() { w.renderRecoveryDeadlineExpired(episode, origin) })
-		})
-		return
-	}
+// renderTerminationFinished applies a deadline's outcome on the main thread.
+// A dead browser process is rebuilt through the one claim for its
+// controller. Anything else changes nothing on screen: the episode closes,
+// the page is left as it is, and the watchdog stays stood down (see
+// renderBrowserTermination.standDownReasonAt).
+func (w *windowsWebviewWindow) renderTerminationFinished(result renderTerminationResult) {
 	r := &w.renderRecovery
-	globalApplication.info("webview2: render recovery re-navigation did not commit before the deadline",
-		"window", w.parent.id, "episode", episode,
-		"navigationStarted", r.recoveryNavID != 0,
-		"navigationId", r.recoveryNavID,
-		"navigationFailed", r.recoveryNavFailed)
-	w.rebuildWebViewWithReason(fmt.Sprintf(
-		"renderer unresponsive; re-navigation did not commit within %s", renderRecoveryNavigateDeadline))
+	navigationStarted := r.active && r.episode == result.episode && r.recoveryNavID != 0
+	globalApplication.info("webview2: render recovery re-navigation did not recover the page",
+		"window", w.parent.id, "episode", result.episode, "navigationStarted", navigationStarted,
+		"outcome", result.outcome.String(), "browserPid", result.pid, "error", renderErrorCode(result.err))
+	w.recordRenderBrowserTermination(result, navigationStarted)
+	if result.outcome == renderTerminationDead {
+		w.claimRenderRebuild(result.generation)
+		return
+	}
+	if r.active && r.episode == result.episode {
+		w.endRenderRecovery("deadline passed; " + result.outcome.String())
+	}
+}
+
+// renderWatchdogRebuildReason is the rebuild reason after the watchdog
+// terminated the browser process.
+const renderWatchdogRebuildReason = "browser process terminated by the render watchdog"
+
+// claimRenderRebuild rebuilds the controller whose browser process the
+// watchdog terminated, once: the browser-exited event and the deadline's own
+// observation both call it, and only the first claim acts. The episode's
+// attempt charge pays for this rebuild, so it charges nothing again.
+func (w *windowsWebviewWindow) claimRenderRebuild(generation uint64) {
+	if !w.renderRecovery.termination.claim(generation) {
+		return
+	}
+	w.endRenderRecovery(renderWatchdogRebuildReason)
+	if w.webviewRecoveryPending {
+		// A queued recovery will replace the controller; make it a rebuild.
+		w.webviewRecoveryPendingAction = webviewRecoveryRebuild
+		return
+	}
+	w.webviewRecoveryPending = true
+	w.webviewRecoveryPendingAction = webviewRecoveryRebuild
+	go InvokeAsync(func() {
+		defer func() {
+			w.webviewRecoveryPending = false
+			w.webviewRecoveryPendingAction = webviewRecoveryNone
+		}()
+		if w.isWindowTearingDown() || w.renderRecovery.termination.current() != generation {
+			return
+		}
+		w.rebuildWebViewWithReason(renderWatchdogRebuildReason)
+	})
+}
+
+// holdRenderBrowserProcess opens a handle to the browser process of a
+// controller that has just shown it is healthy, for the deadline to
+// terminate. The handle lives until the controller is replaced.
+func (w *windowsWebviewWindow) holdRenderBrowserProcess() {
+	r := &w.renderRecovery
+	if w.chromium == nil || r.termination.holds() {
+		return
+	}
+	pid, err := w.chromium.BrowserProcessID()
+	if err == nil {
+		var p renderBrowserProcess
+		if p, err = openRenderBrowserProcess(pid); err == nil {
+			r.termination.hold(p)
+			return
+		}
+	}
+	globalApplication.warning("webview2: no handle to window %v's browser process %d; a hang could not be ended by terminating it: %s",
+		w.parent.id, pid, renderErrorCode(err))
 }
 
 // The "rebuilding" indicator.

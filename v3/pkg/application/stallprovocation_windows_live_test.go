@@ -49,31 +49,6 @@ func requireCIDesktop(t *testing.T) {
 	}
 }
 
-// Browser arguments a downstream application passes through WindowsOptions:
-// a loopback remote debugging port, site isolation and back/forward cache
-// off, and background services off.
-var provocationDisabledFeatures = []string{
-	"Translate", "AutofillServerCommunication", "MediaRouter", "DialMediaRouteProvider",
-	"OptimizationHints", "IsolateOrigins", "site-per-process", "BackForwardCache",
-	"Prerender2", "OverscrollHistoryNavigation",
-}
-
-func provocationBrowserArgs(t *testing.T) []string {
-	t.Helper()
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("free port for remote debugging: %v", err)
-	}
-	port := listener.Addr().(*net.TCPAddr).Port
-	_ = listener.Close()
-	return []string{
-		"--disable-background-networking", "--disable-component-update", "--disable-default-apps",
-		"--disable-sync", "--disable-domain-reliability", "--disable-client-side-phishing-detection",
-		"--no-pings", "--no-experiments", "--no-default-browser-check", "--disk-cache-size=1048576",
-		fmt.Sprintf("--remote-debugging-port=%d", port), "--remote-debugging-address=127.0.0.1",
-	}
-}
-
 // streamPageServer serves a page that streams a websocket frame every 50ms,
 // and counts the frames and records how each websocket ends.
 type streamPageServer struct {
@@ -714,8 +689,8 @@ func TestStallProvocation(t *testing.T) {
 			pages := startStreamPageServer(t)
 			l := startLiveWebviewWith(t, liveOptions{
 				firstURL:         pages.url,
-				browserArgs:      provocationBrowserArgs(t),
-				disabledFeatures: provocationDisabledFeatures,
+				browserArgs:      downstreamBrowserArgs(t),
+				disabledFeatures: downstreamDisabledFeatures,
 				noWatchdog:       true,
 			})
 			d := newStallDetector(t, l, pages)

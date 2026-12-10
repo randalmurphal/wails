@@ -206,12 +206,10 @@ func TestRenderWatchStateFirstNavLatchClearedByControllerReplace(t *testing.T) {
 // budget, nothing ever clears the stand-down and the window stays frozen for
 // the life of the process.
 func TestRenderWatchStateFirstNavStandDownIsBounded(t *testing.T) {
-	var r renderRecoveryState
 	now := time.Date(2026, 8, 7, 12, 0, 0, 0, time.UTC)
-	r.start(now)
 	in := renderStandDownInputs{hasHandle: true, controllerReady: true}
-
-	h := &renderWatchHarness{t: t, r: r, in: in, now: now}
+	h := &renderWatchHarness{t: t, in: in, now: now}
+	h.r.start(now)
 
 	// Boot never commits. Tick until the budget expires.
 	deadline := now.Add(renderFirstNavigationStandDownBudget + renderStandDownPingInterval)

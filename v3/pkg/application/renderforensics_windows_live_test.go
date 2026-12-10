@@ -13,7 +13,6 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"regexp"
 	"runtime"
 	"sort"
 	"strconv"
@@ -516,6 +515,11 @@ func TestLiveRenderHangCapture(t *testing.T) {
 			t.Logf("episode closed: %s", lines[i])
 		}
 	}
+	// The re-navigation recovered the page, so its deadline must not act.
+	l.main.pumpUntil(renderRecoveryNavigateDeadline+time.Second, func() bool { return false })
+	if passed := l.logs.lines(logDeadlinePassed); len(passed) > 0 {
+		t.Errorf("the deadline acted although the re-navigation recovered the page: %v", passed[0].attrs)
+	}
 	if t.Failed() {
 		t.Logf("breadcrumb records:\n%s", strings.Join(lines, "\n"))
 	}
@@ -587,27 +591,23 @@ func (s *holdingServer) close() {
 	}
 }
 
-// The watchdog's log lines this test asserts on.
+// The watchdog's log lines the live tests assert on.
 const (
 	logRenavRequested  = "webview2: render recovery re-navigation requested"
 	logProbeDispatch   = "webview2: render recovery probe dispatch"
 	logProbeCompleted  = "webview2: render recovery probe completed"
-	logDeadlineMissed  = "webview2: render recovery re-navigation did not commit before the deadline"
+	logDeadlinePassed  = "webview2: render recovery deadline passed"
+	logNotRecovered    = "webview2: render recovery re-navigation did not recover the page"
 	logRebuilding      = "webview2: rebuilding controller"
 	logAttemptFinished = "webview2: controller rebuild attempt finished"
 	logRebuildDone     = "webview2: controller rebuild completed"
 )
 
-// observedProcessState matches what the rebuild reports for a browser process
-// it opened a handle to; "not observed" means it had no pid to open.
-var observedProcessState = regexp.MustCompile(`^(running|exited 0x[0-9a-f]{8}|unknown \S.*)$`)
-
 // TestLiveRenderHangRebuild wedges a real WebView2 renderer after pointing the
 // recovery re-navigation at a loopback server that never answers it, so the
-// re-navigation cannot commit and the watchdog escalates to a controller
-// rebuild. It checks the probe and deadline lines, that the rebuild reports
-// the browser process the hang capture recorded and observed its state, and
-// that the rebuilt controller loads the page and answers the watchdog. The
+// re-navigation cannot commit. The deadline must terminate the browser
+// process the hang record names, and the controller must come back on a new
+// browser process, load the page, and run a script only it was asked. The
 // window is never shown.
 func TestLiveRenderHangRebuild(t *testing.T) {
 	l := startLiveWebview(t, liveProbePage)
@@ -620,9 +620,11 @@ func TestLiveRenderHangRebuild(t *testing.T) {
 	// adds request headers and returns, so this request goes to the network
 	// like any other.
 	w.lastNavigatedURL = server.url
+	old := w.chromium
+	oldBrowser := liveBrowserPID(t, w)
 	t.Logf("suspended every renderer thread; processes: %s", l.suspendRenderers(t))
 
-	required := []string{logRenavRequested, logProbeDispatch, logDeadlineMissed, logRebuilding, logAttemptFinished, logRebuildDone}
+	required := []string{logRenavRequested, logProbeDispatch, logDeadlinePassed, logNotRecovered, logRebuilding, logAttemptFinished, logRebuildDone}
 	var lines []string
 	var records []map[string]any
 	var hang, closed map[string]any
@@ -630,7 +632,7 @@ func TestLiveRenderHangRebuild(t *testing.T) {
 		lines, records = readLiveBreadcrumb(l.dir)
 		hang = firstRenderRecord(records, renderForensicsEventHang)
 		closed = firstRenderRecord(records, renderForensicsEventEpisodeEnded)
-		if hang == nil || closed == nil || r.rebuildInFlight || !r.firstNavigationDone {
+		if hang == nil || closed == nil || r.rebuildInFlight || !r.firstNavigationDone || w.chromium == old {
 			return false
 		}
 		for _, msg := range required {
@@ -645,7 +647,7 @@ func TestLiveRenderHangRebuild(t *testing.T) {
 		for _, msg := range required {
 			seen = append(seen, fmt.Sprintf("%q=%d", msg, len(l.logs.lines(msg))))
 		}
-		t.Fatalf("within 150s of suspending the renderer, the hang did not run through to a committed rebuild "+
+		t.Fatalf("within 150s of suspending the renderer, the hang did not run through to a rebuilt controller "+
 			"(hang record=%v, episode-closed record=%v; log lines: %s; server held=%d answered=%d; "+
 			"watchdog: active=%v episode=%d rebuildInFlight=%v firstNavigationDone=%v)",
 			hang != nil, closed != nil, strings.Join(seen, " "), server.held.Load(), server.answered.Load(),
@@ -655,9 +657,8 @@ func TestLiveRenderHangRebuild(t *testing.T) {
 		t.Errorf("the first breadcrumb record is %v, want the hang record: %s", records[0]["event"], lines[0])
 	}
 	episode := recordNumber(hang["episode"])
-	hangBrowser := recordNumber(hang["browserPid"])
-	if hangBrowser == "<nil>" || hangBrowser == "0" {
-		t.Fatalf("the hang record has no browserPid, so the rebuild has no browser process to observe: %s", lines[0])
+	if hangBrowser := recordNumber(hang["browserPid"]); hangBrowser != strconv.FormatUint(uint64(oldBrowser), 10) {
+		t.Errorf("the hang record names browser %s, want the held browser %d: %s", hangBrowser, oldBrowser, lines[0])
 	}
 
 	only := func(msg string) liveLogLine {
@@ -684,75 +685,86 @@ func TestLiveRenderHangRebuild(t *testing.T) {
 	if server.held.Load() == 0 {
 		t.Errorf("the re-navigation never reached the loopback server, so its missed deadline is not the one this test set up")
 	}
-
-	deadline := only(logDeadlineMissed)
-	want(deadline, "episode", episode)
-	want(deadline, "navigationStarted", "true")
-	want(deadline, "navigationFailed", "false")
-	navigationID := deadline.attrs["navigationId"]
-	if navigationID == "" || navigationID == "0" {
-		t.Errorf("the deadline line names no navigation: %v", deadline.attrs)
-	}
-
 	probe := only(logProbeDispatch)
 	want(probe, "episode", episode)
 	want(probe, "dispatch", "ok")
 	want(probe, "navigationStarted", "true")
-	want(probe, "navigationId", navigationID)
-	want(probe, "navigationFailed", "false")
 
-	want(only(logRebuilding), "reason",
-		fmt.Sprintf("renderer unresponsive; re-navigation did not commit within %s", renderRecoveryNavigateDeadline))
+	deadline := only(logDeadlinePassed)
+	want(deadline, "episode", episode)
+	want(deadline, "outcome", renderTerminationDead.String())
+	want(deadline, "browserPid", strconv.FormatUint(uint64(oldBrowser), 10))
+	notRecovered := only(logNotRecovered)
+	want(notRecovered, "navigationStarted", "true")
+	t.Logf("TERMINATED %s after the re-navigation was requested", deadline.at.Sub(requested.at).Round(time.Millisecond))
 
+	want(only(logRebuilding), "reason", renderWatchdogRebuildReason)
 	attempt := only(logAttemptFinished)
-	t.Logf("OLD_BROWSER pid=%s beforeSetup=%q onReturn=%q setupElapsedMs=%s ready=%s indicatorPainted=%s",
-		attempt.attrs["oldBrowserPid"], attempt.attrs["oldBrowserBeforeSetup"], attempt.attrs["oldBrowserOnReturn"],
-		attempt.attrs["elapsedMs"], attempt.attrs["ready"], attempt.attrs["indicatorPainted"])
 	want(attempt, "ready", "true")
 	want(attempt, "lastEpisode", episode)
-	want(attempt, "oldBrowserPid", hangBrowser)
-	for _, key := range []string{"oldBrowserBeforeSetup", "oldBrowserOnReturn"} {
-		if !observedProcessState.MatchString(attempt.attrs[key]) {
-			t.Errorf("%s=%q is not an observed process state", key, attempt.attrs[key])
-		}
+	if recordNumber(closed["episode"]) != episode || closed["outcome"] != renderWatchdogRebuildReason {
+		t.Errorf("the episode-closed record is not the hang episode closed by the claimed rebuild: %v", closed)
 	}
-
-	if recordNumber(closed["episode"]) != episode || closed["outcome"] != "controller rebuilt" {
-		t.Errorf("the episode-closed record is not the hang episode closed by the rebuild: %v", closed)
-	}
-	if w.renderForensics.browserPID != 0 {
-		t.Errorf("the browser pid %d the hang capture stored outlived the rebuild that closed the episode", w.renderForensics.browserPID)
+	if terminated := firstRenderRecord(records, renderForensicsEventTerminated); terminated == nil ||
+		terminated["outcome"] != renderTerminationDead.String() || recordNumber(terminated["pid"]) != strconv.FormatUint(uint64(oldBrowser), 10) {
+		t.Errorf("no browser-terminated breadcrumb record for browser %d: %v", oldBrowser, terminated)
 	}
 	if server.answered.Load() == 0 {
 		t.Errorf("the rebuilt controller committed a navigation, but not to the page it restored")
 	}
-
-	l.showAndAwaitPong(t, time.Now(), "the rebuilt controller's renderer")
-	if infos, err := w.chromium.ProcessInfos(); err != nil {
-		t.Logf("NEW_BROWSER process enumeration failed: %v", err)
-	} else {
-		var listed []string
-		for _, info := range infos {
-			listed = append(listed, fmt.Sprintf("%s:%d", info.Kind, info.ProcessID))
-			if info.Kind == edge.COREWEBVIEW2_PROCESS_KIND_BROWSER {
-				t.Logf("NEW_BROWSER pid=%d sameAsOld=%v", info.ProcessID, strconv.FormatUint(uint64(info.ProcessID), 10) == hangBrowser)
-			}
-		}
-		t.Logf("the rebuilt controller's processes: %s", strings.Join(listed, " "))
+	l.proveNewController(t, old, deadline.at.Add(10*time.Second))
+	if newBrowser := liveBrowserPID(t, w); newBrowser == oldBrowser {
+		t.Errorf("the rebuilt controller runs on the terminated browser's pid %d", oldBrowser)
 	}
-
-	// The probe's script went to the suspended renderer, which cannot run it;
-	// whether WebView2 completes it when the controller closes is not specified.
-	completions := l.logs.lines(logProbeCompleted)
-	if len(completions) == 0 {
-		t.Logf("PROBE_COMPLETION none: the probe sent to the suspended renderer never completed")
-	}
-	for _, completion := range completions {
+	for _, completion := range l.logs.lines(logProbeCompleted) {
 		t.Logf("PROBE_COMPLETION %v", completion.attrs)
 		want(completion, "accepted", "false")
 	}
 	if t.Failed() {
 		t.Logf("breadcrumb records:\n%s", strings.Join(lines, "\n"))
+	}
+}
+
+// liveBrowserPID returns the browser process id of the current controller.
+func liveBrowserPID(t *testing.T, w *windowsWebviewWindow) uint32 {
+	t.Helper()
+	infos, err := w.chromium.ProcessInfos()
+	if err != nil {
+		t.Fatalf("process enumeration failed: %v", err)
+	}
+	for _, info := range infos {
+		if info.Kind == edge.COREWEBVIEW2_PROCESS_KIND_BROWSER {
+			return info.ProcessID
+		}
+	}
+	t.Fatal("no browser process is listed for the controller")
+	return 0
+}
+
+// proveNewController asks the current controller, which must not be old, to
+// return a value no other controller was asked for, and fails unless the
+// answer arrives by deadline.
+func (l *liveWebview) proveNewController(t *testing.T, old *edge.Chromium, deadline time.Time) {
+	t.Helper()
+	w := l.w
+	if w.chromium == old {
+		t.Fatal("the controller was never replaced")
+	}
+	tag := fmt.Sprintf("recovered-%d", time.Now().UnixNano())
+	want, got := strconv.Quote(tag), ""
+	if err := w.chromium.EvalWithCompletion(strconv.Quote(tag), func(errorCode uintptr, result string) {
+		if errorCode == 0 {
+			got = result
+		}
+	}); err != nil {
+		t.Fatalf("ExecuteScript on the new controller: %v", err)
+	}
+	l.main.pumpUntil(time.Until(deadline)+time.Second, func() bool { return got != "" })
+	at := time.Now()
+	if got != want || at.After(deadline) {
+		t.Errorf("the new controller answered %q at %s, want %q by the deadline %s", got, at.Format(time.RFC3339Nano), want, deadline.Format(time.RFC3339Nano))
+	} else {
+		t.Logf("NEW_CONTROLLER answered its own script %s before the deadline", deadline.Sub(at).Round(time.Millisecond))
 	}
 }
 
@@ -1018,9 +1030,10 @@ type socketEvent struct {
 	what string
 }
 
-const socketPage = `<!doctype html><p>browser stall probe</p><script>window.probeSocket = new WebSocket("ws://" + location.host + "/ws")</script>`
+const socketPage = `<!doctype html><p>browser stall probe</p><script>window.probeSocket = new WebSocket("ws://" + location.host + "/ws");%s</script>`
 
-func startSocketPageServer(t *testing.T) *socketPageServer {
+// startSocketPageServer serves socketPage with extraScript added to its script.
+func startSocketPageServer(t *testing.T, extraScript string) *socketPageServer {
 	t.Helper()
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -1034,7 +1047,7 @@ func startSocketPageServer(t *testing.T) *socketPageServer {
 			return
 		}
 		w.Header().Set("Content-Type", "text/html")
-		_, _ = io.WriteString(w, socketPage)
+		_, _ = fmt.Fprintf(w, socketPage, extraScript)
 	})
 	mux.HandleFunc("/ws", func(w http.ResponseWriter, r *http.Request) {
 		c, err := websocket.Accept(w, r, nil)
@@ -1078,402 +1091,410 @@ func (s *socketPageServer) snapshot() []socketEvent {
 	return append([]socketEvent(nil), s.events...)
 }
 
-// The log lines the browser-stall test reports, by label.
-var browserStallMarks = []struct {
-	label string
-	match *regexp.Regexp
-}{
-	{"HANG_DECLARED", regexp.MustCompile(`render recovery episode \d+ started`)},
-	{"CAPTURE", regexp.MustCompile(`capturing render-hang forensics|found no process to dump`)},
-	{"NAVIGATE", regexp.MustCompile(`re-navigation requested`)},
-	{"PROBE", regexp.MustCompile(`recovery probe (dispatch|completed)`)},
-	{"DEADLINE", regexp.MustCompile(`did not commit before the deadline`)},
-	{"REBUILD", regexp.MustCompile(`rebuilding controller|rebuild attempt finished|recovery configuration failed|controller rebuild failed|consecutive recovery attempts|controller rebuild completed`)},
-	{"PROCESS_FAILED", regexp.MustCompile(`process failed`)},
-	{"EPISODE", regexp.MustCompile(`episode closed`)},
+// Browser arguments a downstream application passes through WindowsOptions:
+// a loopback remote debugging port, site isolation and back/forward cache
+// off, and background services off.
+var downstreamDisabledFeatures = []string{
+	"Translate", "AutofillServerCommunication", "MediaRouter", "DialMediaRouteProvider",
+	"OptimizationHints", "IsolateOrigins", "site-per-process", "BackForwardCache",
+	"Prerender2", "OverscrollHistoryNavigation",
 }
 
-const giveUpText = "consecutive recovery attempts have not restored the webview"
-
-// browserStallCase is one way of stalling the browser process, and one point
-// at which the old browser process is terminated.
-type browserStallCase struct {
-	name string
-	// uiThreadOnly suspends only the browser thread that owns its windows;
-	// otherwise every browser thread is suspended.
-	uiThreadOnly bool
-	// terminateBeforeDeadline terminates the old browser once the hang
-	// capture has written its dumps, before the re-navigation deadline can
-	// start a rebuild; otherwise it is terminated once a rebuild is stuck.
-	terminateBeforeDeadline bool
-}
-
-// browserStallObserver runs off the main thread while the browser process is
-// stalled. It records main-thread stalls, and terminates the old browser at
-// the case's point. If the main thread stops pumping for 30s it terminates
-// the browser then; if that does not free it within another 30s, it resumes
-// the suspended threads so the test can end.
-type browserStallObserver struct {
-	t         *testing.T
-	c         browserStallCase
-	l         *liveWebview
-	tracker   *webviewProcessTracker
-	mainID    string // the test goroutine, locked to the main thread
-	start     time.Time
-	browser   windows.Handle
-	browserID uint32
-	stop      chan struct{}
-	done      sync.WaitGroup
-
-	mu       sync.Mutex
-	action   string // what ended the stall, once something did
-	actionAt time.Time
-	stalls   []string
-}
-
-func (o *browserStallObserver) since(at time.Time) string {
-	return fmt.Sprintf("+%.3fs", at.Sub(o.start).Seconds())
-}
-
-func (o *browserStallObserver) taken() (string, time.Time) {
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	return o.action, o.actionAt
-}
-
-func (o *browserStallObserver) take(action string) {
-	o.mu.Lock()
-	o.action, o.actionAt = action, time.Now()
-	o.mu.Unlock()
-}
-
-func (o *browserStallObserver) terminate(why string) {
-	o.t.Logf("TERMINATING %s: %s; main thread stack:\n%s", o.since(time.Now()), why, goroutineStackOf(o.mainID))
-	o.take("terminated")
-	err := windows.TerminateProcess(o.browser, 1)
-	event, _ := windows.WaitForSingleObject(o.browser, 5000)
-	o.t.Logf("BROWSER_TERMINATED %s pid=%d terminateResult=%s exitedWithin5s=%v",
-		o.since(time.Now()), o.browserID, renderErrorCode(err), event == windows.WAIT_OBJECT_0)
-}
-
-// trigger reports why the old browser should be terminated now, or "".
-func (o *browserStallObserver) trigger(now time.Time) string {
-	logs := o.l.logs
-	if now.Sub(o.start) > 200*time.Second {
-		return "200s passed since the stall began"
+func downstreamBrowserArgs(t *testing.T) []string {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("free port for remote debugging: %v", err)
 	}
-	if o.c.terminateBeforeDeadline {
-		hang := logs.matching(func(line liveLogLine) bool { return browserStallMarks[0].match.MatchString(line.msg) })
-		if len(hang) == 0 {
-			return ""
-		}
-		_, records := readLiveBreadcrumb(o.l.dir)
-		if record := firstRenderRecord(records, renderForensicsEventHang); record != nil {
-			targets, dumps := len(strings.Fields(fmt.Sprint(record["dumpTargets"]))), 0
-			for _, r := range records {
-				if r["event"] == renderForensicsEventDump {
-					dumps++
-				}
+	port := listener.Addr().(*net.TCPAddr).Port
+	_ = listener.Close()
+	return []string{
+		"--disable-background-networking", "--disable-component-update", "--disable-default-apps",
+		"--disable-sync", "--disable-domain-reliability", "--disable-client-side-phishing-detection",
+		"--no-pings", "--no-experiments", "--no-default-browser-check", "--disk-cache-size=1048576",
+		fmt.Sprintf("--remote-debugging-port=%d", port), "--remote-debugging-address=127.0.0.1",
+	}
+}
+
+// mainThreadWatch records every stretch of 3s or longer in which the main
+// thread did not pump. If it stops pumping for 60s, the watch terminates
+// every tracked WebView2 process so the test can end.
+type mainThreadWatch struct {
+	mu     sync.Mutex
+	spans  [][2]time.Time
+	open   time.Time
+	stop   chan struct{}
+	done   sync.WaitGroup
+	rescue bool
+}
+
+func watchMainThread(t *testing.T, tracker *webviewProcessTracker) *mainThreadWatch {
+	t.Helper()
+	startMainThreadHeartbeat(t)
+	m := &mainThreadWatch{stop: make(chan struct{})}
+	mainID := currentGoroutineID()
+	m.done.Add(1)
+	go func() {
+		defer m.done.Done()
+		tick := time.NewTicker(100 * time.Millisecond)
+		defer tick.Stop()
+		for i := 0; ; i++ {
+			select {
+			case <-m.stop:
+				return
+			case <-tick.C:
 			}
-			if dumps == targets {
-				return "the hang capture wrote all its dumps"
+			if i%10 == 0 {
+				tracker.sweep()
 			}
+			last := time.Unix(0, heartbeatAt.Load())
+			stale := time.Since(last)
+			m.mu.Lock()
+			switch {
+			case stale >= 3*time.Second && m.open.IsZero():
+				m.open = last
+				t.Logf("MAIN_THREAD_STALL since %s; its stack:\n%s", last.Format(time.RFC3339Nano), goroutineStackOf(mainID))
+			case stale < time.Second && !m.open.IsZero():
+				m.spans = append(m.spans, [2]time.Time{m.open, last})
+				m.open = time.Time{}
+			}
+			if stale > 60*time.Second && !m.rescue {
+				m.rescue = true
+				t.Logf("MAIN_THREAD_BLOCKED for 60s; terminating every tracked WebView2 process so the test can end")
+				tracker.terminateAll()
+			}
+			m.mu.Unlock()
 		}
-		if now.Sub(hang[0].at) > 3*time.Second {
-			return "3s passed since the hang was declared"
-		}
-		return ""
-	}
-	rebuilds := logs.lines(logRebuilding)
-	attempts := logs.lines(logAttemptFinished)
-	for _, attempt := range attempts {
-		if attempt.attrs["ready"] == "true" {
-			return "a rebuild attempt finished with a ready controller"
-		}
-	}
-	if len(logs.matching(func(line liveLogLine) bool { return strings.Contains(line.msg, giveUpText) })) > 0 {
-		return "recovery gave up"
-	}
-	if n := len(rebuilds); n >= 2 && len(attempts) < n && now.Sub(rebuilds[n-1].at) > 15*time.Second {
-		return fmt.Sprintf("rebuild attempt %d has not finished %s after it started", n, now.Sub(rebuilds[n-1].at).Round(time.Second))
-	}
-	return ""
+	}()
+	t.Cleanup(m.close)
+	return m
 }
 
-func (o *browserStallObserver) run() {
-	defer o.done.Done()
-	tick := time.NewTicker(100 * time.Millisecond)
-	defer tick.Stop()
-	var stalledSince time.Time
-	for i := 0; ; i++ {
-		select {
-		case <-o.stop:
-			if !stalledSince.IsZero() {
-				o.mu.Lock()
-				o.stalls = append(o.stalls, fmt.Sprintf("%s..(still stalled)", o.since(stalledSince)))
-				o.mu.Unlock()
-			}
-			return
-		case <-tick.C:
-		}
-		now := time.Now()
-		if i%10 == 0 {
-			o.tracker.sweep()
-		}
-		last := time.Unix(0, heartbeatAt.Load())
-		stale := now.Sub(last)
-		switch {
-		case stale > 3*time.Second && stalledSince.IsZero():
-			stalledSince = last
-			o.t.Logf("MAIN_THREAD_STALL %s: the main thread has not pumped since %s; its stack:\n%s",
-				o.since(now), o.since(last), goroutineStackOf(o.mainID))
-		case stale < time.Second && !stalledSince.IsZero():
-			o.mu.Lock()
-			o.stalls = append(o.stalls, fmt.Sprintf("%s..%s", o.since(stalledSince), o.since(now)))
-			o.mu.Unlock()
-			stalledSince = time.Time{}
-			o.t.Logf("MAIN_THREAD_PUMPING %s again", o.since(now))
-		}
-		action, actionAt := o.taken()
-		switch {
-		case action == "" && stale > 30*time.Second:
-			o.terminate(fmt.Sprintf("the main thread has not pumped for %s", stale.Round(time.Second)))
-		case action == "":
-			if why := o.trigger(now); why != "" {
-				o.terminate(why)
-			}
-		case action == "terminated" && stale > 30*time.Second && now.Sub(actionAt) > 30*time.Second:
-			o.take("resumed")
-			o.t.Logf("BROWSER_RESUMED %s threads=%d: the main thread stayed blocked 30s after the termination",
-				o.since(time.Now()), o.l.resumeAll())
-		}
+func (m *mainThreadWatch) close() {
+	select {
+	case <-m.stop:
+	default:
+		close(m.stop)
+		m.done.Wait()
 	}
 }
 
-// TestLiveBrowserStall is an experiment that reports what the current code
-// does when the WebView2 browser process stops servicing its controller. Each
-// case stalls the browser process, fully or only its window-owning thread,
-// and terminates it at one point: before the re-navigation deadline, or once
-// the rebuild is stuck. It asserts only what makes a run meaningful and that
-// nothing is left behind; everything else is printed as single lines, with
-// times relative to the start of the stall. The window is never shown.
-func TestLiveBrowserStall(t *testing.T) {
-	for _, c := range []browserStallCase{
-		{name: "all-threads/terminate-when-rebuild-stuck"},
-		{name: "ui-thread/terminate-when-rebuild-stuck", uiThreadOnly: true},
-		{name: "all-threads/terminate-before-deadline", terminateBeforeDeadline: true},
-		{name: "ui-thread/terminate-before-deadline", uiThreadOnly: true, terminateBeforeDeadline: true},
-	} {
-		t.Run(c.name, func(t *testing.T) { runBrowserStallCase(t, c) })
+// stalls returns the stalls recorded so far that do not lie inside
+// [allowFrom, allowTo], with a stall still open counted up to now.
+func (m *mainThreadWatch) stalls(allowFrom, allowTo time.Time) []string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	spans := append([][2]time.Time(nil), m.spans...)
+	if !m.open.IsZero() {
+		spans = append(spans, [2]time.Time{m.open, time.Now()})
 	}
+	var found []string
+	for _, span := range spans {
+		if !allowFrom.IsZero() && !span[0].Before(allowFrom.Add(-time.Second)) && !span[1].After(allowTo.Add(time.Second)) {
+			continue
+		}
+		found = append(found, fmt.Sprintf("%s for %s", span[0].Format("15:04:05.000"), span[1].Sub(span[0]).Round(time.Millisecond)))
+	}
+	if m.rescue {
+		found = append(found, "blocked 60s and rescued")
+	}
+	return found
 }
 
-func runBrowserStallCase(t *testing.T, c browserStallCase) {
-	pages := startSocketPageServer(t) // registered first, so it outlives the controller
-	l := startLiveWebview(t, pages.url)
-	w, r := l.w, &l.w.renderRecovery
-	tracker := newWebviewProcessTracker()
-	// Runs after the controller closed and every suspended thread resumed.
+// liveRecoveryCase is one live webview whose browser the test stalls.
+type liveRecoveryCase struct {
+	l       *liveWebview
+	pages   *socketPageServer
+	tracker *webviewProcessTracker
+	watch   *mainThreadWatch
+	start   time.Time
+}
+
+func startLiveRecoveryCase(t *testing.T, extraScript string, opts liveOptions) *liveRecoveryCase {
+	t.Helper()
+	pages := startSocketPageServer(t, extraScript) // registered first, so it outlives the controller
+	opts.firstURL = pages.url
+	l := startLiveWebviewWith(t, opts)
+	c := &liveRecoveryCase{l: l, pages: pages, tracker: newWebviewProcessTracker(), start: time.Now()}
 	l.afterClose = append(l.afterClose, func() {
-		if survivors := tracker.finish(t, 15*time.Second); len(survivors) > 0 {
+		if survivors := c.tracker.finish(t, 15*time.Second); len(survivors) > 0 {
 			t.Errorf("WebView2 processes %v survived TerminateProcess", survivors)
 		}
 	})
-	startMainThreadHeartbeat(t)
+	c.watch = watchMainThread(t, c.tracker)
+	t.Cleanup(func() {
+		if t.Failed() {
+			for _, line := range l.logs.matching(func(line liveLogLine) bool { return !line.at.Before(c.start) }) {
+				t.Logf("TIMELINE %s %s %s %v", line.at.Format("15:04:05.000"), line.level, line.msg, line.attrs)
+			}
+		}
+	})
 	if !l.main.pumpUntil(10*time.Second, func() bool { return len(pages.snapshot()) > 0 }) {
-		t.Fatalf("the page never opened its websocket")
+		t.Fatal("the page never opened its websocket")
 	}
+	return c
+}
 
-	infos, err := w.chromium.ProcessInfos()
-	if err != nil {
-		t.Fatalf("process enumeration failed, so the browser process cannot be found: %v", err)
-	}
-	var browserID uint32
-	var listed []string
-	for _, info := range infos {
-		tracker.add(info.ProcessID, 0)
-		listed = append(listed, fmt.Sprintf("%s:%d", info.Kind, info.ProcessID))
-		if info.Kind == edge.COREWEBVIEW2_PROCESS_KIND_BROWSER {
-			browserID = info.ProcessID
-		}
-	}
-	if browserID == 0 {
-		t.Fatalf("no browser process is listed; processes: %s", strings.Join(listed, " "))
-	}
-	tracker.sweep()
-	browser, err := windows.OpenProcess(windows.SYNCHRONIZE|windows.PROCESS_TERMINATE|windows.PROCESS_QUERY_LIMITED_INFORMATION, false, browserID)
-	if err != nil {
-		t.Fatalf("cannot open the browser process to terminate it later: %v", err)
-	}
-	defer windows.CloseHandle(browser)
-
-	var start time.Time
-	if c.uiThreadOnly {
-		owned, hostChildren := processWindowThreads(browserID, windows.HWND(w.hwnd))
-		t.Logf("BROWSER_WINDOW_THREADS pid=%d owned(tid:windows)=%s underHostWindow(tid:windows)=%s",
-			browserID, formatThreadCounts(owned), formatThreadCounts(hostChildren))
-		// The thread that owns the controller's window under the host window
-		// is the one the host talks to; without one, the thread owning the
-		// most windows.
-		var ui uint32
-		for _, counts := range []map[uint32]int{hostChildren, owned} {
-			for tid, n := range counts {
-				if ui == 0 || n > counts[ui] {
-					ui = tid
-				}
-			}
-			if ui != 0 {
-				break
-			}
-		}
-		if ui == 0 {
-			t.Fatalf("no thread of browser process %d owns a window, so there is no UI thread to suspend", browserID)
-		}
-		handle, err := suspendThread(ui)
-		if err != nil {
-			t.Fatalf("cannot suspend the browser's UI thread: %v", err)
-		}
-		l.addSuspended([]windows.Handle{handle})
-		start = time.Now()
-		t.Logf("BROWSER_UI_THREAD_SUSPENDED +0.000s pid=%d tid=%d ownsWindows=%d underHostWindow=%d processes: %s",
-			browserID, ui, owned[ui], hostChildren[ui], strings.Join(listed, " "))
-	} else {
-		handles, err := suspendProcessThreads(browserID)
+// stallBrowser suspends every thread of the current controller's browser
+// process, or only the thread that owns the controller's window, and returns
+// the browser's pid.
+func (c *liveRecoveryCase) stallBrowser(t *testing.T, uiThreadOnly bool) uint32 {
+	t.Helper()
+	w := c.l.w
+	pid := liveBrowserPID(t, w)
+	c.tracker.add(pid, 0)
+	c.tracker.sweep()
+	if !uiThreadOnly {
+		handles, err := suspendProcessThreads(pid)
 		if err != nil {
 			t.Fatalf("cannot suspend the browser process: %v", err)
 		}
-		l.addSuspended(handles)
-		start = time.Now()
-		t.Logf("BROWSER_SUSPENDED +0.000s pid=%d threads=%d processes: %s", browserID, len(handles), strings.Join(listed, " "))
+		c.l.addSuspended(handles)
+		t.Logf("BROWSER_SUSPENDED pid=%d threads=%d", pid, len(handles))
+		return pid
 	}
-	since := func(at time.Time) string { return fmt.Sprintf("+%.3fs", at.Sub(start).Seconds()) }
+	owned, hostChildren := processWindowThreads(pid, windows.HWND(w.hwnd))
+	var ui uint32
+	for _, counts := range []map[uint32]int{hostChildren, owned} {
+		for tid, n := range counts {
+			if ui == 0 || n > counts[ui] {
+				ui = tid
+			}
+		}
+		if ui != 0 {
+			break
+		}
+	}
+	if ui == 0 {
+		t.Fatalf("no thread of browser process %d owns a window", pid)
+	}
+	handle, err := suspendThread(ui)
+	if err != nil {
+		t.Fatalf("cannot suspend the browser's UI thread: %v", err)
+	}
+	c.l.addSuspended([]windows.Handle{handle})
+	t.Logf("BROWSER_UI_THREAD_SUSPENDED pid=%d tid=%d owned(tid:windows)=%s underHostWindow(tid:windows)=%s",
+		pid, ui, formatThreadCounts(owned), formatThreadCounts(hostChildren))
+	return pid
+}
 
-	o := &browserStallObserver{t: t, c: c, l: l, tracker: tracker, mainID: currentGoroutineID(), start: start,
-		browser: browser, browserID: browserID, stop: make(chan struct{})}
-	o.done.Add(1)
-	go o.run()
-	stopObserver := func() {
-		select {
-		case <-o.stop:
-		default:
-			close(o.stop)
-			o.done.Wait()
+// awaitDeadline pumps until the deadline reports on browser pid, calling
+// during on every pump, and returns that report.
+func (c *liveRecoveryCase) awaitDeadline(t *testing.T, pid uint32, during func()) liveLogLine {
+	t.Helper()
+	want := strconv.FormatUint(uint64(pid), 10)
+	var found []liveLogLine
+	if !c.l.main.pumpUntil(90*time.Second, func() bool {
+		if during != nil {
+			during()
 		}
+		found = c.l.logs.matching(func(line liveLogLine) bool {
+			return line.msg == logDeadlinePassed && line.attrs["browserPid"] == want
+		})
+		return len(found) > 0
+	}) {
+		r := &c.l.w.renderRecovery
+		t.Fatalf("within 90s no deadline acted on browser %d (watchdog: active=%v episode=%d pingSerial=%d lastPongSerial=%d standDown=%q)",
+			pid, r.active, r.episode, r.pingSerial, r.lastPongSerial, r.standDownReason)
 	}
-	defer stopObserver()
+	t.Logf("DEADLINE %v", found[0].attrs)
+	return found[0]
+}
 
-	// Everything the main thread can see between pumps.
-	pingSerial, pongSerial, navID := r.pingSerial, r.lastPongSerial, r.recoveryNavID
-	shown := w.chromium
-	finished := func() bool {
-		if r.pingSerial != pingSerial {
-			pingSerial = r.pingSerial
-			t.Logf("PING serial=%d sent %s", pingSerial, since(r.lastPingAt))
-		}
-		if r.lastPongSerial != pongSerial {
-			pongSerial = r.lastPongSerial
-			t.Logf("PONG serial=%d %s", pongSerial, since(r.lastPongAt))
-		}
-		if r.recoveryNavID != navID {
-			navID = r.recoveryNavID
-			t.Logf("NAVIGATION_STARTED id=%d seen %s", navID, since(time.Now()))
-		}
-		// Every controller's first navigation hides it in a window that is
-		// not shown; show each new one so its renderer gets pinged as before.
-		if w.chromium != nil && w.chromium != shown && r.firstNavigationDone && !r.rebuildInFlight {
-			shown = w.chromium
-			t.Logf("NEW_CONTROLLER committed its first navigation; shown %s (result %s)", since(time.Now()), renderErrorCode(w.chromium.Show()))
-		}
-		action, at := o.taken()
-		if action == "" {
-			return false
-		}
-		if r.lastPongAt.After(at) && r.lastPongSerial == r.pingSerial && !r.rebuildInFlight {
-			return true
-		}
-		gaveUp := len(l.logs.matching(func(line liveLogLine) bool { return strings.Contains(line.msg, giveUpText) })) > 0
-		return gaveUp && time.Since(at) > 30*time.Second
+// awaitRecovery checks that the deadline terminated browser pid and that the
+// window came back on a new browser process: a new controller that loaded the
+// page and answered its own script within 10s of the termination.
+func (c *liveRecoveryCase) awaitRecovery(t *testing.T, old *edge.Chromium, pid uint32, during func()) time.Time {
+	t.Helper()
+	w, r := c.l.w, &c.l.w.renderRecovery
+	deadline := c.awaitDeadline(t, pid, during)
+	if deadline.attrs["outcome"] != renderTerminationDead.String() {
+		t.Fatalf("the deadline did not terminate browser %d: %v", pid, deadline.attrs)
 	}
-	recovered := l.main.pumpUntil(330*time.Second, finished)
-	stopObserver()
+	terminatedAt := deadline.at
+	reopened := func() bool {
+		for _, e := range c.pages.snapshot() {
+			if e.what == "opened" && e.at.After(terminatedAt) {
+				return true
+			}
+		}
+		return false
+	}
+	if !c.l.main.pumpUntil(30*time.Second, func() bool { return w.chromium != old && !r.rebuildInFlight && reopened() }) {
+		t.Fatalf("within 30s of the termination the window did not come back (replaced=%v rebuildInFlight=%v pageReopened=%v)",
+			w.chromium != old, r.rebuildInFlight, reopened())
+	}
+	c.l.proveNewController(t, old, terminatedAt.Add(10*time.Second))
+	if newBrowser := liveBrowserPID(t, w); newBrowser == pid {
+		t.Errorf("the new controller runs on the terminated browser's pid %d", pid)
+	} else {
+		c.tracker.add(newBrowser, 0)
+		t.Logf("RECOVERED on browser %d, %s after the termination", newBrowser, time.Since(terminatedAt).Round(time.Millisecond))
+	}
+	for _, line := range c.l.logs.lines(logRebuilding) {
+		if line.at.After(terminatedAt) && line.attrs["reason"] != renderWatchdogRebuildReason {
+			t.Errorf("a rebuild after the termination gave reason %q, want %q", line.attrs["reason"], renderWatchdogRebuildReason)
+		}
+	}
+	if gaveUp := c.l.logs.matching(func(line liveLogLine) bool {
+		return strings.Contains(line.msg, "consecutive recovery attempts have not restored the webview")
+	}); len(gaveUp) > 0 {
+		t.Errorf("recovery gave up: %s", gaveUp[0].msg)
+	}
+	_, records := readLiveBreadcrumb(c.l.dir)
+	found := false
+	for _, record := range records {
+		found = found || (record["event"] == renderForensicsEventTerminated && recordNumber(record["pid"]) == strconv.FormatUint(uint64(pid), 10))
+	}
+	if !found && c.l.dir != "" {
+		t.Errorf("no browser-terminated breadcrumb record for browser %d", pid)
+	}
+	return terminatedAt
+}
 
-	action, actionAt := o.taken()
-	if action == "" {
-		t.Errorf("the observer took no action within the test's bound, so the stall never ended")
-	}
-	if recovered && r.lastPongAt.After(actionAt) {
-		t.Logf("RECOVERED %s: pong serial=%d, %s after the browser was %s",
-			since(r.lastPongAt), r.lastPongSerial, r.lastPongAt.Sub(actionAt).Round(time.Millisecond), action)
-		if infos, err := w.chromium.ProcessInfos(); err != nil {
-			t.Logf("NEW_BROWSER process enumeration failed: %v", err)
-		} else {
-			listed = nil
-			for _, info := range infos {
-				tracker.add(info.ProcessID, 0)
-				listed = append(listed, fmt.Sprintf("%s:%d", info.Kind, info.ProcessID))
-				if info.Kind == edge.COREWEBVIEW2_PROCESS_KIND_BROWSER {
-					t.Logf("NEW_BROWSER pid=%d sameAsOld=%v", info.ProcessID, info.ProcessID == browserID)
+// TestLiveBrowserStallRecovery stalls a real WebView2 browser process and
+// checks that the watchdog's deadline terminates it and the window comes back
+// on a new browser process, without the host's UI thread stalling. The window
+// is never shown.
+func TestLiveBrowserStallRecovery(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		uiThreadOnly  bool
+		priorAttempts int
+		blockHost     bool
+	}{
+		{name: "all-threads"},
+		{name: "ui-thread", uiThreadOnly: true},
+		// The episode spends the last attempt; the browser-exited event must
+		// not charge again and refuse the rebuild.
+		{name: "all-threads-two-earlier-attempts", priorAttempts: 2},
+		// The host's UI thread is busy when the deadline passes; the
+		// termination must not wait for it.
+		{name: "all-threads-host-blocked-at-deadline", blockHost: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := startLiveRecoveryCase(t, "", liveOptions{})
+			w := c.l.w
+			old := w.chromium
+			w.webviewRecoveryAttempts = tc.priorAttempts
+			pid := c.stallBrowser(t, tc.uiThreadOnly)
+			var blockedFrom, blockedTo time.Time
+			during := func() {
+				if tc.blockHost && blockedFrom.IsZero() && len(c.l.logs.lines(logRenavRequested)) > 0 {
+					blockedFrom = time.Now()
+					time.Sleep(8 * time.Second) // across the 5s deadline
+					blockedTo = time.Now()
+					t.Logf("HOST_BLOCKED from %s to %s", blockedFrom.Format("15:04:05.000"), blockedTo.Format("15:04:05.000"))
 				}
 			}
-			t.Logf("NEW_BROWSER processes: %s", strings.Join(listed, " "))
-		}
-	} else {
-		t.Logf("RECOVERED none: no pong after the browser was %s %s (watchdog: active=%v episode=%d rebuildInFlight=%v firstNavigationDone=%v pingSerial=%d lastPongSerial=%d attempts=%d)",
-			action, since(actionAt), r.active, r.episode, r.rebuildInFlight, r.firstNavigationDone, r.pingSerial, r.lastPongSerial, w.webviewRecoveryAttempts)
+			terminatedAt := c.awaitRecovery(t, old, pid, during)
+			if tc.blockHost && (terminatedAt.Before(blockedFrom) || terminatedAt.After(blockedTo)) {
+				t.Errorf("the termination at %s did not happen while the host was blocked (%s to %s)",
+					terminatedAt.Format("15:04:05.000"), blockedFrom.Format("15:04:05.000"), blockedTo.Format("15:04:05.000"))
+			}
+			if stalls := c.watch.stalls(blockedFrom, blockedTo); len(stalls) > 0 {
+				t.Errorf("the host's UI thread stalled for 3s or longer: %v", stalls)
+			}
+		})
 	}
+}
 
-	o.mu.Lock()
-	t.Logf("MAIN_THREAD_STALLS [%s] (3s or longer without pumping)", strings.Join(o.stalls, " "))
-	o.mu.Unlock()
-	if action != "" {
-		t.Logf("STALL_ENDED_BY %s %s", action, since(actionAt))
+// TestLiveBrowserStallCap stalls the browser three times in a row. The first
+// two stalls are terminated and recovered; the third hits the cap, and the
+// watchdog then leaves the stalled browser alone and stands down.
+func TestLiveBrowserStallCap(t *testing.T) {
+	c := startLiveRecoveryCase(t, "", liveOptions{})
+	w, r := c.l.w, &c.l.w.renderRecovery
+	for cycle := 1; cycle <= 2; cycle++ {
+		old := w.chromium
+		pid := c.stallBrowser(t, false)
+		c.awaitRecovery(t, old, pid, nil)
+		c.l.showAndAwaitPong(t, time.Now(), fmt.Sprintf("the browser recovered from stall %d", cycle))
 	}
-	hangLines := l.logs.matching(func(line liveLogLine) bool { return browserStallMarks[0].match.MatchString(line.msg) })
-	captureLines := l.logs.matching(func(line liveLogLine) bool { return browserStallMarks[1].match.MatchString(line.msg) })
-	navigateLines := l.logs.lines(logRenavRequested)
-	rebuildLines := l.logs.lines(logRebuilding)
-	if len(hangLines) > 0 && len(captureLines) > 0 {
-		t.Logf("CAPTURE_CALLS_MS %d (BrowserProcessID and the process enumeration, between the hang line and the capture line)",
-			captureLines[0].at.Sub(hangLines[0].at).Milliseconds())
+	old := w.chromium
+	pid := c.stallBrowser(t, false)
+	deadline := c.awaitDeadline(t, pid, nil)
+	if deadline.attrs["outcome"] != renderTerminationCapped.String() {
+		t.Fatalf("the third deadline did %v, want the cap", deadline.attrs)
 	}
-	if len(captureLines) > 0 && len(navigateLines) > 0 {
-		t.Logf("NAVIGATE_CALL_MS %d (from the capture line to the re-navigation line)", navigateLines[0].at.Sub(captureLines[0].at).Milliseconds())
+	browser, err := windows.OpenProcess(windows.SYNCHRONIZE, false, pid)
+	if err != nil {
+		t.Fatalf("cannot open the stalled browser %d: %v", pid, err)
 	}
-	for _, event := range pages.snapshot() {
-		relative := ""
-		if len(rebuildLines) > 0 {
-			relative += fmt.Sprintf("; %dms after the first rebuilding-controller line", event.at.Sub(rebuildLines[0].at).Milliseconds())
-		}
-		if action != "" {
-			relative += fmt.Sprintf("; %dms after the browser was %s", event.at.Sub(actionAt).Milliseconds(), action)
-		}
-		t.Logf("WEBSOCKET conn=%d %s %s%s", event.conn, since(event.at), event.what, relative)
+	defer windows.CloseHandle(browser)
+	c.l.main.pumpUntil(3*time.Second, func() bool { return false })
+	if event, _ := windows.WaitForSingleObject(browser, 0); event != uint32(windows.WAIT_TIMEOUT) {
+		t.Errorf("the capped deadline still ended browser %d", pid)
 	}
-	self := uint32(os.Getpid())
-	for _, p := range tracker.startedSince(start) {
-		kind := "child of " + strconv.FormatUint(uint64(p.parent), 10)
-		switch p.parent {
-		case 0:
-			kind = "listed by WebView2"
-		case self:
-			kind = "started by this test process (a browser process)"
-		}
-		t.Logf("PROCESS_STARTED pid=%d first seen %s, %s (seen by a sweep every 1s)", p.pid, since(p.at), kind)
+	terminations := c.l.logs.matching(func(line liveLogLine) bool {
+		return line.msg == logDeadlinePassed && line.attrs["outcome"] == renderTerminationDead.String()
+	})
+	if len(terminations) != 2 {
+		t.Errorf("%d terminations, want 2", len(terminations))
 	}
-	for _, mark := range browserStallMarks {
-		for _, line := range l.logs.matching(func(line liveLogLine) bool { return mark.match.MatchString(line.msg) }) {
-			t.Logf("%s %s %s %v", mark.label, since(line.at), line.msg, line.attrs)
-		}
+	if w.chromium != old || r.active || r.rebuildInFlight {
+		t.Errorf("the capped deadline changed the window (replaced=%v active=%v rebuildInFlight=%v)", w.chromium != old, r.active, r.rebuildInFlight)
 	}
-	lines, records := readLiveBreadcrumb(l.dir)
-	for i, record := range records {
-		if record["event"] == renderForensicsEventHang {
-			t.Logf("HANG_RECORD browserPid=%s matchesStalled=%v", recordNumber(record["browserPid"]),
-				recordNumber(record["browserPid"]) == strconv.FormatUint(uint64(browserID), 10))
-		}
-		t.Logf("BREADCRUMB %s", lines[i])
+	if reason := r.termination.standDownReasonAt(time.Now()); reason != "browser termination cap reached" {
+		t.Errorf("stand-down after the cap is %q, want the cap", reason)
 	}
-	for _, line := range l.logs.matching(func(line liveLogLine) bool { return !line.at.Before(start) }) {
-		t.Logf("TIMELINE %s %s %s %v", since(line.at), line.level, line.msg, line.attrs)
+	if stalls := c.watch.stalls(time.Time{}, time.Time{}); len(stalls) > 0 {
+		t.Errorf("the host's UI thread stalled for 3s or longer: %v", stalls)
+	}
+}
+
+// TestLiveRenderHangSameOrigin wedges the renderer of a page served over
+// loopback with the downstream browser arguments (site isolation off), so the
+// recovery re-navigates to the same origin. It reports whether the
+// re-navigation recovered the page or the deadline terminated the browser,
+// and checks that the page came back without the host stalling. One variant
+// registers a beforeunload handler, which makes the browser wait on the
+// renderer before it starts a navigation.
+func TestLiveRenderHangSameOrigin(t *testing.T) {
+	for _, tc := range []struct{ name, script string }{
+		{"plain", ""},
+		{"beforeunload", `addEventListener("beforeunload", () => {});`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := startLiveRecoveryCase(t, tc.script, liveOptions{
+				browserArgs:      downstreamBrowserArgs(t),
+				disabledFeatures: downstreamDisabledFeatures,
+			})
+			w, r := c.l.w, &c.l.w.renderRecovery
+			old := w.chromium
+			oldBrowser := liveBrowserPID(t, w)
+			t.Logf("suspended every renderer thread; processes: %s", c.l.suspendRenderers(t))
+			ended := func() bool { return r.episode >= 1 && !r.active && !r.rebuildInFlight }
+			if !c.l.main.pumpUntil(120*time.Second, ended) {
+				t.Fatalf("within 120s the episode did not end (active=%v episode=%d rebuildInFlight=%v)", r.active, r.episode, r.rebuildInFlight)
+			}
+			path := "the re-navigation committed"
+			proofBy := time.Now().Add(10 * time.Second)
+			if passed := c.l.logs.lines(logDeadlinePassed); len(passed) > 0 {
+				path = "the deadline " + passed[0].attrs["outcome"]
+				proofBy = passed[0].at.Add(10 * time.Second)
+				if passed[0].attrs["outcome"] != renderTerminationDead.String() {
+					t.Errorf("the deadline did not terminate the browser: %v", passed[0].attrs)
+				}
+				if !c.l.main.pumpUntil(30*time.Second, func() bool { return w.chromium != old && !r.rebuildInFlight }) {
+					t.Fatal("the window did not come back after the termination")
+				}
+			}
+			navigationStarted := "not reported"
+			if lines := c.l.logs.lines(logNotRecovered); len(lines) > 0 {
+				navigationStarted = lines[0].attrs["navigationStarted"]
+			} else if lines := c.l.logs.lines(logProbeDispatch); len(lines) > 0 {
+				navigationStarted = lines[0].attrs["navigationStarted"]
+			}
+			t.Logf("SAME_ORIGIN_RECOVERY %s: %s; navigationStarted=%s; old browser %d", tc.name, path, navigationStarted, oldBrowser)
+			if w.chromium != old {
+				c.l.proveNewController(t, old, proofBy)
+			} else {
+				c.l.showAndAwaitPong(t, time.Now(), "the re-navigated page")
+			}
+			if stalls := c.watch.stalls(time.Time{}, time.Time{}); len(stalls) > 0 {
+				t.Errorf("the host's UI thread stalled for 3s or longer: %v", stalls)
+			}
+		})
 	}
 }

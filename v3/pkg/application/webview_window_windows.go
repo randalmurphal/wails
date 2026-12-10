@@ -3606,6 +3606,17 @@ func (w *windowsWebviewWindow) processFailed(sender *edge.ICoreWebView2, args *e
 		return
 	}
 
+	// The render watchdog terminated this browser and its episode already
+	// paid for the rebuild: claim it rather than charge the budget again.
+	if generation := w.renderRecovery.termination.current(); kind == edge.COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED &&
+		w.renderRecovery.termination.requestedFor(generation) {
+		globalApplication.info("webview2: browser process exited after the render watchdog terminated it",
+			"window", w.parent.id, "details", processFailureDetails(args))
+		w.renderRecovery.termination.browserExited(generation)
+		w.claimRenderRebuild(generation)
+		return
+	}
+
 	if w.webviewRecoveryPending {
 		// If a renderer re-navigation was queued for this controller and the
 		// browser process died before it ran, upgrade the queued callback in
@@ -3730,10 +3741,6 @@ func (w *windowsWebviewWindow) rebuildWebViewWithReason(reason string) {
 			w.webviewRecoveryPendingAction = webviewRecoveryNone
 		}()
 	}
-	// The browser process id the hang capture read, if this rebuild ends an
-	// episode it captured. Taken before the loop: the loop closes the episode.
-	oldBrowserPID := w.renderForensics.browserPID
-	w.renderForensics.browserPID = 0
 	for {
 		// A window destroyed between the failure and this callback has no HWND to
 		// embed into - shutting the app down kills the WebView2 processes, so a
@@ -3751,33 +3758,21 @@ func (w *windowsWebviewWindow) rebuildWebViewWithReason(reason string) {
 		// silently falls back to windowed hosting, so a WebView2CompositionHosting
 		// window would come back with the wrong hosting mode.
 		w.requestCancellation.close()
-		ready := func() bool {
-			// Diagnostic only, first attempt only: whether the old browser
-			// process had exited before setup and when setup returned.
-			oldBrowser := observeOldBrowserProcess(oldBrowserPID)
-			defer oldBrowser.close()
-			oldBrowserPID = 0
-			if w.chromium != nil {
-				w.chromium.Close()
-			}
-			// Repaint after Close so the WebView2 child HWND no longer covers the
-			// client area and the GDI rebuilding indicator is visible.
-			w.repaintRenderRecoveryIndicator()
-			w.chromium = w.newChromium()
-			beforeSetup := oldBrowser.state()
-			started := time.Now()
-			ready := w.setupChromium(true)
-			globalApplication.info("webview2: controller rebuild attempt finished",
-				"window", w.parent.id,
-				"lastEpisode", w.renderRecovery.episode,
-				"ready", ready,
-				"indicatorPainted", w.renderRecovery.indicatorPainted,
-				"elapsedMs", time.Since(started).Milliseconds(),
-				"oldBrowserPid", oldBrowser.pid,
-				"oldBrowserBeforeSetup", beforeSetup,
-				"oldBrowserOnReturn", oldBrowser.state())
-			return ready
-		}()
+		if w.chromium != nil {
+			w.chromium.Close()
+		}
+		// Repaint after Close so the WebView2 child HWND no longer covers the
+		// client area and the GDI rebuilding indicator is visible.
+		w.repaintRenderRecoveryIndicator()
+		w.chromium = w.newChromium()
+		started := time.Now()
+		ready := w.setupChromium(true)
+		globalApplication.info("webview2: controller rebuild attempt finished",
+			"window", w.parent.id,
+			"lastEpisode", w.renderRecovery.episode,
+			"ready", ready,
+			"indicatorPainted", w.renderRecovery.indicatorPainted,
+			"elapsedMs", time.Since(started).Milliseconds())
 		if ready {
 			return
 		}

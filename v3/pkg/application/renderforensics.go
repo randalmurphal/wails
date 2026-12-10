@@ -70,6 +70,7 @@ const (
 	renderForensicsEventHang         = "hang"
 	renderForensicsEventDump         = "dump"
 	renderForensicsEventEpisodeEnded = "episode-closed"
+	renderForensicsEventTerminated   = "browser-terminated"
 )
 
 // renderProcessRole is what the dump decision reads, so that the decision
@@ -201,12 +202,6 @@ type renderForensicsState struct {
 	// startedAt is when the captured episode was declared, and the base for
 	// the duration in the close record.
 	startedAt time.Time
-
-	// browserPID is the browser process id the capture read for the open
-	// episode, or 0. A rebuild during that episode takes it to observe
-	// whether the old browser process exits, so the rebuild never has to ask
-	// the controller itself. Cleared when the episode closes.
-	browserPID uint32
 }
 
 // claimCapture reports whether this window should capture forensics for
@@ -229,7 +224,6 @@ func (s *renderForensicsState) closeCapture(episode uint64, now time.Time) (time
 		return 0, false
 	}
 	s.open = false
-	s.browserPID = 0
 	elapsed := now.Sub(s.startedAt)
 	if elapsed < 0 {
 		// A clock step backwards must not produce a negative duration in the

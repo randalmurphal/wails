@@ -15,11 +15,13 @@ import "time"
 // All state here is main-thread only: WebView2 raises its callbacks on the
 // message loop, and every timer callback hops back onto it with InvokeAsync
 // before touching anything. Nothing in this file takes a lock, and nothing in
-// it may be called from another goroutine.
+// it may be called from another goroutine. The one exception is the
+// termination field, which the deadline timer's goroutine also uses and which
+// guards itself (renderwatch_terminate.go).
 
 const (
 	// renderRecoveryNavigateDeadline bounds how long the recovery
-	// re-navigation gets to commit before the controller is rebuilt. The
+	// re-navigation gets to commit before the browser process is terminated. The
 	// re-navigation only ever targets lastNavigatedURL — for a packaged app
 	// a local asset-server URL that commits in well under a second on a
 	// healthy renderer — so overrunning this means the renderer main thread
@@ -216,6 +218,11 @@ type renderRecoveryState struct {
 	// indicatorPainted records whether the "rebuilding" indicator has been
 	// painted since the current rebuild attempt started. Diagnostic only.
 	indicatorPainted bool
+
+	// termination is what an episode's deadline uses to terminate the
+	// browser process. Unlike everything above, it is also used by the
+	// deadline timer's goroutine, and guards itself.
+	termination renderBrowserTermination
 }
 
 // snapshot fills the watchdog half of the hang snapshot. The host adds the
@@ -283,6 +290,8 @@ func (r *renderRecoveryState) stop() bool {
 	r.awaitingRecoveryNav = false
 	r.recoveryNavID = 0
 	r.recoveryNavFailed = false
+	// The window is going away: its browser process handle with it.
+	r.termination.replaced()
 	// The window is being destroyed: no rebuild is in flight any more.
 	r.rebuildInFlight = false
 	return true
@@ -379,6 +388,10 @@ func (r *renderRecoveryState) standDownReasonAt(in renderStandDownInputs, now ti
 	switch {
 	case r.active || in.recoveryPending:
 		return renderStandDownRecovering
+	case r.termination.standDownReasonAt(now) != "":
+		// A deadline could not terminate the browser, or the termination cap
+		// is reached: detecting another hang could only end the same way.
+		return r.termination.standDownReasonAt(now)
 	case !in.hasHandle:
 		return renderStandDownNoHandle
 	case r.suspended:
@@ -741,6 +754,7 @@ func (r *renderRecoveryState) rebuildFailed() bool {
 // cold start in every sense, including for the first-navigation budget, which
 // restarts here.
 func (r *renderRecoveryState) controllerReplaced(now time.Time) {
+	r.termination.replaced()
 	r.suspended = false
 	r.firstNavigationDone = false
 	r.standDownSince = now
@@ -766,6 +780,7 @@ func (r *renderRecoveryState) endEpisode(now time.Time) bool {
 	if !r.active {
 		return false
 	}
+	r.termination.disarm(r.episode)
 	r.stopNavigateTimer()
 	r.stopRecoveryProbeTimer()
 	r.active = false

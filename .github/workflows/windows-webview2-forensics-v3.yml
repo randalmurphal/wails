@@ -66,7 +66,7 @@ jobs:
         env:
           WAILS_RENDER_FORENSICS_ARTIFACTS: ${{ runner.temp }}\render-forensics
         run: |
-          go test -count=1 -v -timeout 5m -run '^TestRenderHangCapture' ./pkg/application
+          go test -count=1 -v -timeout 5m -run '^(TestRenderHangCapture|TestRenderWatchdogRebuildBudget)' ./pkg/application
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           go test -count=1 -v -timeout 5m -run '^TestEmbedPump' ./internal/webview2/pkg/edge
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -82,11 +82,11 @@ jobs:
         run: |
           go test -count=1 -v -timeout 5m -tags webview2_recovery_test -run '^TestLiveRenderHangRebuild$' ./pkg/application
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Live browser process stall (experiment)
+      - name: Live browser stall recovery
         env:
           WAILS_RENDER_FORENSICS_ARTIFACTS: ${{ runner.temp }}\render-forensics
         run: |
-          go test -count=1 -v -timeout 20m -tags webview2_recovery_test -run '^TestLiveBrowserStall$' ./pkg/application
+          go test -count=1 -v -timeout 25m -tags webview2_recovery_test -run '^(TestLiveBrowserStallRecovery|TestLiveBrowserStallCap|TestLiveRenderHangSameOrigin)$' ./pkg/application
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Live controller recovery with injected failures
         run: ./scripts/test-webview2-recovery.ps1

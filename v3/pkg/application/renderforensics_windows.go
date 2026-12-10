@@ -107,16 +107,10 @@ func (w *windowsWebviewWindow) captureRenderHang(episode uint64, reason string) 
 		capture.captureError = "process enumeration unavailable: the window has no WebView2 instance"
 	} else {
 		capture.runtimeVersion = w.chromium.RuntimeVersion()
-		// The browser process id comes off the ICoreWebView2, which is only
-		// safe to call once the controller's COM setup has finished — see
-		// edge.Chromium.IsReady. Recovery can open an episode before that.
-		if !w.chromium.IsReady() {
-			capture.captureError = "browser process id unavailable: the controller is not ready"
-		} else if pid, err := w.chromium.BrowserProcessID(); err != nil {
-			capture.captureError = "browser process id unavailable: " + err.Error()
-		} else {
-			capture.browserPID = pid
-			w.renderForensics.browserPID = pid
+		// The pid of the browser handle held for the deadline; no WebView2
+		// call reads it at hang time.
+		if capture.browserPID = w.renderRecovery.termination.heldPID(); capture.browserPID == 0 {
+			capture.captureError = "browser process id unavailable: no browser process handle is held"
 		}
 		// The process snapshot hangs off the environment, not the controller,
 		// so it is readable even on the not-ready path above.
@@ -408,60 +402,51 @@ func evictOldRenderDumps(dir string) {
 	}
 }
 
-// oldBrowserProcess observes, for one rebuild attempt, the browser process
-// the hang capture recorded, so the attempt can log whether that process had
-// exited before setup and when setup returned. It makes no WebView2 call,
-// never waits, and holds a SYNCHRONIZE handle that keeps the pid from being
-// reused while it is open.
-type oldBrowserProcess struct {
-	pid     uint32
-	handle  windows.Handle
-	failure string
+// windowsBrowserProcess is a browser process handle opened while its
+// controller was healthy. SYNCHRONIZE and PROCESS_TERMINATE are all the
+// deadline needs, and holding the handle keeps the pid from being reused.
+type windowsBrowserProcess struct {
+	id     uint32
+	handle windows.Handle
 }
 
-// observeOldBrowserProcess opens pid. A zero pid (no hang capture read one)
-// observes nothing.
-func observeOldBrowserProcess(pid uint32) *oldBrowserProcess {
-	o := &oldBrowserProcess{pid: pid}
-	if pid == 0 {
-		return o
-	}
-	handle, err := windows.OpenProcess(windows.SYNCHRONIZE|windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
+func openRenderBrowserProcess(pid uint32) (renderBrowserProcess, error) {
+	handle, err := windows.OpenProcess(windows.SYNCHRONIZE|windows.PROCESS_TERMINATE, false, pid)
 	if err != nil {
-		o.failure = "unknown OpenProcess " + renderErrorCode(err)
-		return o
+		return nil, err
 	}
-	o.handle = handle
-	return o
+	return &windowsBrowserProcess{id: pid, handle: handle}, nil
 }
 
-// state samples the process without waiting: "running", "exited <code>",
-// "unknown <step> <error>", or "not observed".
-func (o *oldBrowserProcess) state() string {
-	switch {
-	case o.pid == 0:
-		return "not observed"
-	case o.handle == 0:
-		return o.failure
-	}
-	event, err := windows.WaitForSingleObject(o.handle, 0)
-	switch {
-	case err != nil:
-		return "unknown WaitForSingleObject " + renderErrorCode(err)
-	case event == uint32(windows.WAIT_TIMEOUT):
-		return "running"
-	case event != windows.WAIT_OBJECT_0:
-		return fmt.Sprintf("unknown wait result 0x%08x", event)
-	}
-	var code uint32
-	if err := windows.GetExitCodeProcess(o.handle, &code); err != nil {
-		return "exited, code unknown " + renderErrorCode(err)
-	}
-	return fmt.Sprintf("exited 0x%08x", code)
+func (p *windowsBrowserProcess) pid() uint32 { return p.id }
+
+func (p *windowsBrowserProcess) terminate() error { return windows.TerminateProcess(p.handle, 1) }
+
+func (p *windowsBrowserProcess) exited(wait time.Duration) bool {
+	event, err := windows.WaitForSingleObject(p.handle, uint32(wait.Milliseconds()))
+	return err == nil && event == windows.WAIT_OBJECT_0
 }
 
-func (o *oldBrowserProcess) close() {
-	if o.handle != 0 {
-		_ = windows.CloseHandle(o.handle)
+func (p *windowsBrowserProcess) close() { _ = windows.CloseHandle(p.handle) }
+
+// recordRenderBrowserTermination appends what an episode's deadline did.
+func (w *windowsWebviewWindow) recordRenderBrowserTermination(result renderTerminationResult, navigationStarted bool) {
+	dir := globalApplication.options.Windows.RenderForensicsDir
+	if dir == "" {
+		return
 	}
+	record := renderForensicsRecord{
+		Timestamp: time.Now().UTC().Format(time.RFC3339Nano),
+		Event:     renderForensicsEventTerminated,
+		Episode:   result.episode,
+		Window:    uint64(w.parent.id),
+		Reason:    fmt.Sprintf("navigationStarted=%v", navigationStarted),
+		PID:       result.pid,
+		Outcome:   result.outcome.String(),
+		Result:    renderErrorCode(result.err),
+	}
+	go func() {
+		defer handlePanic()
+		appendRenderBreadcrumb(dir, record)
+	}()
 }

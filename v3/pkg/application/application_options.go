@@ -295,6 +295,14 @@ type WindowsOptions struct {
 
 	// Path where the WebView2 stores the user data. If empty %APPDATA%\[BinaryName.exe] will be used.
 	// If the path is not valid, a messagebox will be displayed with the error and the app will exit with error code.
+	//
+	// Every window and every copy of the application that uses the same path
+	// shares one WebView2 browser process. When a page stops running script
+	// and re-navigating it does not recover it within 5 seconds, the render
+	// watchdog terminates that browser process and rebuilds the window's
+	// controller on a new one, so every window sharing the path reloads. The
+	// watchdog does this at most twice in 10 minutes per window; after that,
+	// or when it cannot terminate the process, it leaves the page as it is.
 	WebviewUserDataPath string
 
 	// Path to the directory with WebView2 executables. If empty WebView2 installed in the system will be used.
@@ -334,9 +342,9 @@ type WindowsOptions struct {
 	// created.
 	//
 	// When set, the render watchdog captures evidence at the moment it
-	// declares a renderer hung, BEFORE the recovery escalation rebuilds the
-	// controller and reaps the WebView2 process tree along with the wedged
-	// renderer. Two artifacts land in the directory:
+	// declares a renderer hung, BEFORE the recovery escalation terminates the
+	// WebView2 browser process (see WebviewUserDataPath). Two artifacts land
+	// in the directory:
 	//
 	//   - renderer-hang-<utc>-<kind>-pid<pid>.dmp: a minidump of each
 	//     renderer process, the browser process and the GPU process
@@ -346,7 +354,8 @@ type WindowsOptions struct {
 	//     retained; older hangs' dumps are deleted as new ones land.
 	//   - render-hang-breadcrumbs.jsonl: an append-only flat-JSON log of the
 	//     hang (with a snapshot of the watchdog and host window state),
-	//     the dump attempts and the episode's outcome. It holds numbers,
+	//     the dump attempts, what the deadline did to the browser process,
+	//     and the episode's outcome. It holds numbers,
 	//     flags and file names only. Capped at 256KB, oldest records dropped
 	//     first.
 	//

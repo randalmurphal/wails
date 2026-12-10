@@ -87,17 +87,12 @@ func TestRenderForensicsCloseCapture(t *testing.T) {
 		if !state.claimCapture(`C:\forensics`, 2, base) {
 			t.Fatal("claimCapture refused a fresh episode")
 		}
-		state.browserPID = 4242
 		duration, ok := state.closeCapture(2, base.Add(7*time.Second))
 		if !ok {
 			t.Fatal("closeCapture refused the open episode")
 		}
 		if duration != 7*time.Second {
 			t.Fatalf("duration = %v, want 7s", duration)
-		}
-		// A later rebuild outside this episode must not observe its browser.
-		if state.browserPID != 0 {
-			t.Fatalf("browserPID = %d after the episode closed, want 0", state.browserPID)
 		}
 		// endRenderRecovery is called by several unrelated paths; only the
 		// first may produce a record.
