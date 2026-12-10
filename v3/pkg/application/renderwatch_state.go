@@ -229,6 +229,9 @@ type renderRecoveryState struct {
 	// browser process. Unlike everything above, it is also used by the
 	// deadline timer's goroutine, and guards itself.
 	termination renderBrowserTermination
+
+	// stall is the open stall, if any, and the slow-pong window.
+	stall renderStallWatch
 }
 
 // snapshot fills the watchdog half of the hang snapshot. The host adds the
@@ -454,6 +457,12 @@ type renderTickOutcome struct {
 	// missed and silent describe the hang, set only for renderTickRecover.
 	missed uint64
 	silent time.Duration
+
+	// stallSince is set, only for renderTickPing, on the tick that noticed a
+	// stall: when its oldest unanswered ping went out. stallMissed is how
+	// many pings were unanswered then.
+	stallSince  time.Time
+	stallMissed uint64
 }
 
 // tick runs one watchdog tick: re-evaluate the stand-down conditions, apply
@@ -476,6 +485,15 @@ func (r *renderRecoveryState) tick(in renderStandDownInputs, now time.Time) rend
 		return out
 	}
 	out.action = renderTickPing
+	if missed >= renderStallMisses {
+		since, ok := r.stall.sentAt(r.lastPongSerial + 1)
+		if !ok {
+			since = r.lastPongAt
+		}
+		if r.stall.begin(since) {
+			out.stallSince, out.stallMissed = since, missed
+		}
+	}
 	return out
 }
 
@@ -517,6 +535,7 @@ func (r *renderRecoveryState) applyStandUp(now time.Time) string {
 // moves lastPongAt forward, which is a claim that the renderer is known-good
 // as of now. Only call it where that claim is true.
 func (r *renderRecoveryState) resetPingDeadline(now time.Time) {
+	r.stall.end(renderStallEndedWrittenOff, now)
 	r.lastPongSerial = r.pingSerial
 	r.lastPongAt = now
 	r.nonPongStreak = 0
@@ -545,6 +564,7 @@ func (r *renderRecoveryState) nextPingSerial() uint64 {
 func (r *renderRecoveryState) pingDispatched(serial uint64, now time.Time) {
 	r.pingSerial = serial
 	r.lastPingAt = now
+	r.stall.dispatched(serial, now)
 }
 
 // renderPingScript is the constant JavaScript expression evaluated by each
@@ -586,6 +606,7 @@ func (r *renderRecoveryState) recordPong(serial uint64, now time.Time) bool {
 	}
 	r.lastPongSerial = serial
 	r.lastPongAt = now
+	r.stall.answered(serial, now)
 	return true
 }
 
@@ -613,10 +634,11 @@ func (r *renderRecoveryState) recordPong(serial uint64, now time.Time) bool {
 // browser process answering, so the failure is a broken document rather than
 // a wedged main thread, and a controller rebuild is the wrong response. The
 // streak this returns is what makes it visible instead.
-func (r *renderRecoveryState) nonPongReceived(sent uint64) (int, bool) {
+func (r *renderRecoveryState) nonPongReceived(sent uint64, now time.Time) (int, bool) {
 	if !r.pingIsOutstanding(sent) {
 		return r.nonPongStreak, false
 	}
+	r.stall.end(renderStallEndedWrittenOff, now)
 	r.lastPongSerial = r.pingSerial
 	r.nonPongStreak++
 	return r.nonPongStreak, true
@@ -780,10 +802,11 @@ func (r *renderRecoveryState) controllerReplaced(now time.Time) {
 // false when one is already open: repeat hang signals during an episode are
 // informational, and extending the deadline for each one would let a renderer
 // that keeps reporting itself unresponsive postpone the rebuild indefinitely.
-func (r *renderRecoveryState) beginEpisode() (uint64, bool) {
+func (r *renderRecoveryState) beginEpisode(now time.Time) (uint64, bool) {
 	if r.active {
 		return r.episode, false
 	}
+	r.stall.end(renderStallEndedEscalated, now)
 	r.active = true
 	r.episode++
 	return r.episode, true

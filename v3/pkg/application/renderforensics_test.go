@@ -182,11 +182,11 @@ func TestRenderProcessSummary(t *testing.T) {
 
 func TestRenderDumpFileNameAndRecognition(t *testing.T) {
 	stamp := time.Date(2026, 8, 18, 17, 4, 5, 123000000, time.UTC)
-	name := renderDumpFileName(stamp, "browser", 4242)
+	name := renderDumpFileName(renderForensicsDumpPrefix, stamp, "browser", 4242)
 	if want := "renderer-hang-20260818T170405.123Z-browser-pid4242.dmp"; name != want {
 		t.Fatalf("renderDumpFileName = %q, want %q", name, want)
 	}
-	if !isRenderDumpFile(name) {
+	if !isRenderDumpFile(name, renderForensicsDumpPrefix) {
 		t.Fatalf("isRenderDumpFile(%q) = false, want true", name)
 	}
 	// Retention must never touch anything this package did not write.
@@ -197,13 +197,25 @@ func TestRenderDumpFileNameAndRecognition(t *testing.T) {
 		"renderer-hang-20260818T170405.123Z-pid1.dmp.tmp",
 		"",
 	} {
-		if isRenderDumpFile(other) {
+		if isRenderDumpFile(other, renderForensicsDumpPrefix) {
 			t.Fatalf("isRenderDumpFile(%q) = true, want false", other)
 		}
 	}
+	// The hang and stall series never count each other's files, so an
+	// early stall dump can never evict a hang capture.
+	stall := renderDumpFileName(renderForensicsStallDumpPrefix, stamp, "browser", 4242)
+	if want := "renderer-stall-20260818T170405.123Z-browser-pid4242.dmp"; stall != want {
+		t.Fatalf("stall dump name = %q, want %q", stall, want)
+	}
+	if isRenderDumpFile(stall, renderForensicsDumpPrefix) || isRenderDumpFile(name, renderForensicsStallDumpPrefix) {
+		t.Fatal("a dump of one series is recognised as a dump of the other")
+	}
+	if !isRenderDumpFile(stall, renderForensicsStallDumpPrefix) {
+		t.Fatalf("isRenderDumpFile(%q, stall prefix) = false, want true", stall)
+	}
 	// A local-zone timestamp must still produce a UTC name.
 	local := stamp.In(time.FixedZone("UTC+5", 5*3600))
-	if got := renderDumpFileName(local, "browser", 4242); got != name {
+	if got := renderDumpFileName(renderForensicsDumpPrefix, local, "browser", 4242); got != name {
 		t.Fatalf("renderDumpFileName is not UTC-normalised: %q vs %q", got, name)
 	}
 }
@@ -261,7 +273,7 @@ func TestRenderDumpsToEvict(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			input := append([]string(nil), test.names...)
-			got := renderDumpsToEvict(input, test.keep)
+			got := renderDumpsToEvict(input, renderForensicsDumpPrefix, test.keep)
 			if strings.Join(got, ",") != strings.Join(test.want, ",") {
 				t.Fatalf("renderDumpsToEvict = %v, want %v", got, test.want)
 			}
@@ -451,7 +463,7 @@ func TestCreateUniqueRenderDumpFileNeverTruncatesOnCollision(t *testing.T) {
 		wg.Add(1)
 		go func(idx int) {
 			defer wg.Done()
-			f, path, err := createUniqueRenderDumpFile(dir, stamp, "renderer", 4242)
+			f, path, err := createUniqueRenderDumpFile(dir, renderForensicsDumpPrefix, stamp, "renderer", 4242)
 			if err != nil {
 				errs[idx] = err
 				return
@@ -472,7 +484,7 @@ func TestCreateUniqueRenderDumpFileNeverTruncatesOnCollision(t *testing.T) {
 			t.Fatalf("duplicate path allocated: %s", paths[i])
 		}
 		seen[paths[i]] = true
-		if !isRenderDumpFile(filepath.Base(paths[i])) {
+		if !isRenderDumpFile(filepath.Base(paths[i]), renderForensicsDumpPrefix) {
 			t.Fatalf("allocated name %q is not recognized by retention", filepath.Base(paths[i]))
 		}
 	}

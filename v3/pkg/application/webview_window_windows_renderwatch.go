@@ -207,6 +207,7 @@ func (w *windowsWebviewWindow) renderPingTick(cycle uint64) {
 	// clearing. The interval is read after the branches, so a tick that
 	// stands down slows the cadence and one that stands up restores it.
 	defer func() { w.armRenderPingTimer(r.pingTickInterval()) }()
+	defer w.reportRenderStall()
 
 	outcome := r.tick(w.renderStandDownInputs(), time.Now())
 	if outcome.stoodUpFrom != "" {
@@ -232,6 +233,9 @@ func (w *windowsWebviewWindow) renderPingTick(cycle uint64) {
 			"WebView2 ran no script for %s (%d consecutive liveness pings unanswered)",
 			outcome.silent.Round(time.Second), outcome.missed))
 	case renderTickPing:
+		if !outcome.stallSince.IsZero() {
+			w.captureRenderStall(outcome.stallSince, outcome.stallMissed)
+		}
 		w.sendRenderPing()
 	}
 }
@@ -267,6 +271,7 @@ func (w *windowsWebviewWindow) sendRenderPing() {
 // main thread like the rest of the watchdog.
 func (w *windowsWebviewWindow) renderPongReceived(sent uint64, errorCode uintptr, result string) {
 	r := &w.renderRecovery
+	defer w.reportRenderStall()
 	if errorCode != 0 {
 		// The request was completed without the renderer evaluating it - the
 		// usual cause is the document being replaced while the ping was in
@@ -302,7 +307,7 @@ func (w *windowsWebviewWindow) renderPongReceived(sent uint64, errorCode uintptr
 // tick the streak first gets long enough to mean something, like every other
 // transition the watchdog logs.
 func (w *windowsWebviewWindow) renderNonPongReceived(sent uint64) {
-	streak, counted := w.renderRecovery.nonPongReceived(sent)
+	streak, counted := w.renderRecovery.nonPongReceived(sent, time.Now())
 	if !counted || streak != renderNonPongWarnStreak {
 		return
 	}
@@ -352,10 +357,11 @@ func (w *windowsWebviewWindow) beginRenderRecovery(origin *edge.Chromium, reason
 			maxWebviewRecoveryAttempts, w.parent.id, reason)
 		return
 	}
-	episode, opened := r.beginEpisode()
+	episode, opened := r.beginEpisode(time.Now())
 	if !opened {
 		return
 	}
+	w.reportRenderStall()
 	globalApplication.error("webview2: render recovery episode %d started for window %v (attempt %d of %d): %s",
 		episode, w.parent.id, w.webviewRecoveryAttempts, maxWebviewRecoveryAttempts, reason)
 

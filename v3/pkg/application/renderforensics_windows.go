@@ -243,7 +243,7 @@ func runRenderHangCapture(capture renderHangCapture) {
 			Kind:      target.Kind,
 		}
 		started := time.Now()
-		name, size, failure := writeRenderMiniDump(capture.dir, now, target.Kind, target.PID)
+		name, size, failure := writeRenderMiniDump(capture.dir, renderForensicsDumpPrefix, now, target.Kind, target.PID)
 		record.File = name
 		// How long the write took: the dump pauses the process it reads.
 		record.DurationMs = time.Since(started).Milliseconds()
@@ -260,7 +260,7 @@ func runRenderHangCapture(capture renderHangCapture) {
 		appendRenderBreadcrumb(capture.dir, record)
 	}
 
-	evictOldRenderDumps(capture.dir)
+	evictOldRenderDumps(capture.dir, renderForensicsDumpPrefix)
 }
 
 // writeRenderMiniDump dumps one process into an exclusively created file under
@@ -268,7 +268,7 @@ func runRenderHangCapture(capture renderHangCapture) {
 // failure it returns a step name and an error number, safe to record as is.
 // All DbgHelp calls are serialized process-wide because MiniDumpWriteDump is
 // not thread-safe.
-func writeRenderMiniDump(dir string, now time.Time, kind string, pid uint32) (string, int64, string) {
+func writeRenderMiniDump(dir, prefix string, now time.Time, kind string, pid uint32) (string, int64, string) {
 	renderForensicsDumpMu.Lock()
 	defer renderForensicsDumpMu.Unlock()
 
@@ -288,7 +288,7 @@ func writeRenderMiniDump(dir string, now time.Time, kind string, pid uint32) (st
 	}
 	defer func() { _ = windows.CloseHandle(handle) }()
 
-	file, path, err := createUniqueRenderDumpFile(dir, now, kind, pid)
+	file, path, err := createUniqueRenderDumpFile(dir, prefix, now, kind, pid)
 	name := filepath.Base(path)
 	if err != nil {
 		return name, 0, "create file " + renderErrorCode(err)
@@ -375,10 +375,10 @@ func trimRenderBreadcrumbFile(path string) {
 	}
 }
 
-// evictOldRenderDumps enforces the dump retention bound, counted in captures.
-// Only files this package named are candidates; anything else in the
-// directory is left alone.
-func evictOldRenderDumps(dir string) {
+// evictOldRenderDumps enforces the dump retention bound of the series named by
+// prefix, counted in captures. Only files of that series are candidates;
+// anything else in the directory is left alone.
+func evictOldRenderDumps(dir, prefix string) {
 	renderForensicsWriteMu.Lock()
 	defer renderForensicsWriteMu.Unlock()
 
@@ -389,11 +389,11 @@ func evictOldRenderDumps(dir string) {
 	}
 	var names []string
 	for _, entry := range entries {
-		if !entry.IsDir() && isRenderDumpFile(entry.Name()) {
+		if !entry.IsDir() && isRenderDumpFile(entry.Name(), prefix) {
 			names = append(names, entry.Name())
 		}
 	}
-	for _, name := range renderDumpsToEvict(names, renderForensicsDumpKeep) {
+	for _, name := range renderDumpsToEvict(names, prefix, renderForensicsDumpKeep) {
 		if err := os.Remove(filepath.Join(dir, name)); err != nil {
 			globalApplication.error("webview2: could not delete the old render-hang dump %s (error %s)", name, renderErrorCode(err))
 			continue
@@ -449,6 +449,123 @@ func (w *windowsWebviewWindow) recordRenderDeadline(result renderTerminationResu
 	}
 	go func() {
 		defer handlePanic()
+		appendRenderBreadcrumb(dir, record)
+	}()
+}
+
+// renderStallDumpPIDs allows one early stall dump per browser process per
+// renderStallDumpCooldown, across every window. It is separate from
+// renderForensicsPIDs so that an early dump never stops the hang capture that
+// may follow it from dumping the same browser.
+var renderStallDumpPIDs = renderForensicsPIDLimiter{cooldown: renderStallDumpCooldown}
+
+// captureRenderStall writes one minidump of the browser process for a stall
+// the watchdog just noticed: since is when its oldest unanswered ping went
+// out, and missed is how many pings are unanswered. Main thread only and
+// never blocking. It makes no WebView2 call (the pid is the browser handle
+// held since the controller was healthy) and takes no recovery action.
+func (w *windowsWebviewWindow) captureRenderStall(since time.Time, missed uint64) {
+	waitedMs := time.Since(since).Milliseconds()
+	dir := globalApplication.options.Windows.RenderForensicsDir
+	pid := w.renderRecovery.termination.heldPID()
+	skip := ""
+	switch {
+	case dir == "":
+		skip = "render forensics are disabled"
+	case pid == 0:
+		skip = "no browser process handle is held"
+	case !renderStallDumpPIDs.claim(pid, time.Now()):
+		skip = "this browser had an early dump in the last 10 minutes"
+	}
+	if skip != "" {
+		globalApplication.debug("webview2: render stall; no early minidump",
+			"window", w.parent.id, "missed", missed, "waitedMs", waitedMs, "why", skip)
+		return
+	}
+	globalApplication.info("webview2: render stall; writing an early browser minidump",
+		"window", w.parent.id, "browserPid", pid, "missed", missed, "waitedMs", waitedMs)
+	record := renderForensicsRecord{
+		Event:           renderForensicsEventStall,
+		Window:          uint64(w.parent.id),
+		Reason:          fmt.Sprintf("%d consecutive liveness pings unanswered; the oldest for %d ms", missed, waitedMs),
+		PID:             pid,
+		Kind:            "browser",
+		renderHangState: w.renderHangSnapshot(),
+	}
+	done := make(chan struct{})
+	w.renderStallDump = done
+	go func() {
+		defer handlePanic()
+		defer close(done)
+		runRenderStallCapture(dir, record)
+	}()
+}
+
+// runRenderStallCapture writes the early dump, its breadcrumb record, and the
+// stall series' retention.
+func runRenderStallCapture(dir string, record renderForensicsRecord) {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		globalApplication.error("webview2: render-hang forensics directory is unusable (error %s)", renderErrorCode(err))
+		return
+	}
+	now := time.Now().UTC()
+	record.Timestamp = now.Format(time.RFC3339Nano)
+	name, size, failure := writeRenderMiniDump(dir, renderForensicsStallDumpPrefix, now, record.Kind, record.PID)
+	record.File = name
+	record.DurationMs = time.Since(now).Milliseconds()
+	if failure != "" {
+		record.Result = renderForensicsResultFailed
+		record.Error = failure
+		globalApplication.error("webview2: early stall minidump of browser pid %d failed: %s", record.PID, failure)
+	} else {
+		record.Result = renderForensicsResultOK
+		record.Bytes = size
+		globalApplication.info("webview2: early stall minidump written", "pid", record.PID, "file", name, "bytes", size)
+	}
+	appendRenderBreadcrumb(dir, record)
+	evictOldRenderDumps(dir, renderForensicsStallDumpPrefix)
+}
+
+// reportRenderStall logs the slowest pong of the last minute when it was slow,
+// and reports the stall that just ended, if any: a breadcrumb record when that
+// stall got an early dump, written after the dump's own record. Main thread
+// only.
+func (w *windowsWebviewWindow) reportRenderStall() {
+	r := &w.renderRecovery
+	if slowest, serial, slow := r.stall.slowPong(time.Now()); slow {
+		globalApplication.info("webview2: slowest render liveness pong in the last minute",
+			"window", w.parent.id, "latencyMs", slowest.Milliseconds(), "serial", serial)
+	}
+	ended, ok := r.stall.takeEnd()
+	if !ok {
+		return
+	}
+	done := w.renderStallDump
+	w.renderStallDump = nil
+	if done == nil {
+		globalApplication.debug("webview2: render stall ended",
+			"window", w.parent.id, "how", ended.how, "waitedMs", ended.waited.Milliseconds())
+		return
+	}
+	globalApplication.info("webview2: render stall ended",
+		"window", w.parent.id, "how", ended.how, "waitedMs", ended.waited.Milliseconds())
+	record := renderForensicsRecord{
+		Timestamp:  time.Now().UTC().Format(time.RFC3339Nano),
+		Event:      renderForensicsEventStallEnded,
+		Window:     uint64(w.parent.id),
+		Outcome:    ended.how,
+		DurationMs: ended.waited.Milliseconds(),
+	}
+	if ended.how == renderStallEndedEscalated && r.active {
+		record.Episode = r.episode
+	}
+	dir := globalApplication.options.Windows.RenderForensicsDir
+	go func() {
+		defer handlePanic()
+		select {
+		case <-done:
+		case <-time.After(time.Minute):
+		}
 		appendRenderBreadcrumb(dir, record)
 	}()
 }

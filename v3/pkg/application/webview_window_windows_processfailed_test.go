@@ -337,7 +337,7 @@ func TestNavigationCompletedCallbackGatesRecoveryOnSuccessAndNavID(t *testing.T)
 	}
 	w.renderRecovery.start(time.Now())
 	t.Cleanup(func() { w.renderRecovery.stop() })
-	w.renderRecovery.beginEpisode()
+	w.renderRecovery.beginEpisode(time.Now())
 	w.renderRecovery.expectRecoveryNavigation()
 	w.renderRecovery.rebuildStarted()
 

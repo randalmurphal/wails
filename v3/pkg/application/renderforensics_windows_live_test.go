@@ -410,6 +410,53 @@ func readLiveBreadcrumb(dir string) (lines []string, records []map[string]any) {
 	return lines, records
 }
 
+// renderRecordsOf returns every record of this event, in order.
+func renderRecordsOf(records []map[string]any, event string) []map[string]any {
+	var found []map[string]any
+	for _, record := range records {
+		if record["event"] == event {
+			found = append(found, record)
+		}
+	}
+	return found
+}
+
+// requireStallEscalated checks what a hang leaves behind once the watchdog
+// noticed its stall one ping interval earlier: exactly one early dump of the
+// held browser, written first, and a record saying that the
+// stall escalated into the hang's episode.
+func requireStallEscalated(t *testing.T, l *liveWebview, hang map[string]any) {
+	t.Helper()
+	var lines []string
+	var records []map[string]any
+	l.main.pumpUntil(10*time.Second, func() bool {
+		lines, records = readLiveBreadcrumb(l.dir)
+		return len(renderRecordsOf(records, renderForensicsEventStallEnded)) > 0
+	})
+	stalls := renderRecordsOf(records, renderForensicsEventStall)
+	ended := renderRecordsOf(records, renderForensicsEventStallEnded)
+	if len(stalls) != 1 || len(ended) != 1 {
+		t.Errorf("%d early-stall and %d early-stall-ended records, want 1 of each:\n%s",
+			len(stalls), len(ended), strings.Join(lines, "\n"))
+		return
+	}
+	// The ended record and the hang record are written by two goroutines
+	// started together, so only the early-stall record's place is fixed.
+	if records[0]["event"] != renderForensicsEventStall {
+		t.Errorf("the breadcrumb does not open with the early-stall record:\n%s", strings.Join(lines, "\n"))
+	}
+	stall := stalls[0]
+	if stall["kind"] != "browser" || stall["result"] != renderForensicsResultOK ||
+		recordNumber(stall["pid"]) != recordNumber(hang["browserPid"]) ||
+		!strings.HasPrefix(fmt.Sprint(stall["file"]), renderForensicsStallDumpPrefix) {
+		t.Errorf("the early-stall record is not a written dump of the held browser %v: %v", hang["browserPid"], stall)
+	}
+	if ended[0]["outcome"] != renderStallEndedEscalated || recordNumber(ended[0]["episode"]) != recordNumber(hang["episode"]) {
+		t.Errorf("the early-stall-ended record does not say the stall escalated into episode %v: %v", hang["episode"], ended[0])
+	}
+	t.Logf("EARLY_STALL %v; ENDED %v", stall, ended[0])
+}
+
 // firstRenderRecord returns the first record of this event, or nil.
 func firstRenderRecord(records []map[string]any, event string) map[string]any {
 	for _, record := range records {
@@ -467,9 +514,7 @@ func TestLiveRenderHangCapture(t *testing.T) {
 			"(%d records; watchdog: active=%v episode=%d pingSerial=%d lastPongSerial=%d)",
 			len(records), r.active, r.episode, r.pingSerial, r.lastPongSerial)
 	}
-	if records[0]["event"] != renderForensicsEventHang {
-		t.Errorf("the first breadcrumb record is %v, want the hang record: %s", records[0]["event"], lines[0])
-	}
+	requireStallEscalated(t, l, hang)
 	if declared, err := time.Parse(time.RFC3339Nano, fmt.Sprint(hang["ts"])); err == nil {
 		t.Logf("hang declared %s after the suspension: %s", declared.Sub(suspendedAt).Round(time.Millisecond), hang["reason"])
 	}
@@ -601,6 +646,8 @@ const (
 	logRebuilding      = "webview2: rebuilding controller"
 	logAttemptFinished = "webview2: controller rebuild attempt finished"
 	logRebuildDone     = "webview2: controller rebuild completed"
+	logStallDump       = "webview2: render stall; writing an early browser minidump"
+	logSlowPong        = "webview2: slowest render liveness pong in the last minute"
 )
 
 // TestLiveRenderHangRebuild wedges a real WebView2 renderer after pointing the
@@ -653,9 +700,7 @@ func TestLiveRenderHangRebuild(t *testing.T) {
 			hang != nil, closed != nil, strings.Join(seen, " "), server.held.Load(), server.answered.Load(),
 			r.active, r.episode, r.rebuildInFlight, r.firstNavigationDone)
 	}
-	if records[0]["event"] != renderForensicsEventHang {
-		t.Errorf("the first breadcrumb record is %v, want the hang record: %s", records[0]["event"], lines[0])
-	}
+	requireStallEscalated(t, l, hang)
 	episode := recordNumber(hang["episode"])
 	if hangBrowser := recordNumber(hang["browserPid"]); hangBrowser != strconv.FormatUint(uint64(oldBrowser), 10) {
 		t.Errorf("the hang record names browser %s, want the held browser %d: %s", hangBrowser, oldBrowser, lines[0])
@@ -1412,6 +1457,112 @@ func TestLiveBrowserStallRecovery(t *testing.T) {
 // TestLiveBrowserStallCap stalls the browser three times in a row. The first
 // two stalls are terminated and recovered; the third hits the cap, and the
 // watchdog then leaves the stalled browser alone and stands down.
+// TestLiveBrowserShortStall suspends the browser's UI thread for 12 s and
+// resumes it. The watchdog notices the stall at the second unanswered ping,
+// about 10 s in, and must write exactly one early dump of the browser, take
+// no recovery action, record that the stall ended with a pong, and log the
+// slow pong within the minute.
+func TestLiveBrowserShortStall(t *testing.T) {
+	c := startLiveRecoveryCase(t, "", liveOptions{})
+	l, r := c.l, &c.l.w.renderRecovery
+	old := l.w.chromium
+	if !l.main.pumpUntil(30*time.Second, func() bool {
+		return r.standDownReason == "" && r.lastPongSerial > 0 && r.termination.heldPID() != 0
+	}) {
+		t.Fatalf("the watchdog never armed with a held browser (standDown=%q lastPongSerial=%d heldPid=%d)",
+			r.standDownReason, r.lastPongSerial, r.termination.heldPID())
+	}
+	// Suspend half a second before a ping is due, so the second unanswered
+	// ping is counted about 10.5 s in, inside the 12 s.
+	serial := r.pingSerial
+	if !l.main.pumpUntil(2*renderPingInterval, func() bool { return r.pingSerial > serial }) {
+		t.Fatal("no liveness ping went out within two ping intervals")
+	}
+	dispatched := time.Now()
+	l.main.pumpUntil(renderPingInterval, func() bool { return time.Since(dispatched) >= renderPingInterval-500*time.Millisecond })
+	pid := c.stallBrowser(t, true)
+	suspendedAt := time.Now()
+	l.main.pumpUntil(12*time.Second, func() bool { return false })
+	l.resumeAll()
+	t.Logf("RESUMED the browser's UI thread %s after suspending it", time.Since(suspendedAt).Round(time.Millisecond))
+
+	var lines []string
+	var records []map[string]any
+	if !l.main.pumpUntil(15*time.Second, func() bool {
+		lines, records = readLiveBreadcrumb(l.dir)
+		return len(renderRecordsOf(records, renderForensicsEventStallEnded)) > 0
+	}) {
+		t.Fatalf("within 15s of the resume no early-stall-ended record (watchdog: pingSerial=%d lastPongSerial=%d):\n%s",
+			r.pingSerial, r.lastPongSerial, strings.Join(lines, "\n"))
+	}
+	// Past the moment a hang would have been declared, had the stall gone on.
+	l.main.pumpUntil(time.Until(suspendedAt.Add(renderPingHangDeadline+2*renderPingInterval)), func() bool { return false })
+	lines, records = readLiveBreadcrumb(l.dir)
+	t.Logf("breadcrumb records:\n%s", strings.Join(lines, "\n"))
+
+	stalls := renderRecordsOf(records, renderForensicsEventStall)
+	ended := renderRecordsOf(records, renderForensicsEventStallEnded)
+	if len(stalls) != 1 {
+		t.Errorf("%d early-stall records, want exactly 1", len(stalls))
+	} else if stall := stalls[0]; stall["kind"] != "browser" || stall["result"] != renderForensicsResultOK ||
+		recordNumber(stall["pid"]) != strconv.FormatUint(uint64(pid), 10) {
+		t.Errorf("the early-stall record is not a written dump of browser %d: %v", pid, stall)
+	}
+	if dumps := l.logs.lines(logStallDump); len(dumps) != 1 {
+		t.Errorf("%d %q lines, want 1", len(dumps), logStallDump)
+	} else {
+		t.Logf("EARLY_DUMP %v", dumps[0].attrs)
+	}
+	var onDisk []string
+	if entries, err := os.ReadDir(l.dir); err == nil {
+		for _, entry := range entries {
+			if isRenderDumpFile(entry.Name(), renderForensicsStallDumpPrefix) {
+				onDisk = append(onDisk, entry.Name())
+			}
+		}
+	}
+	if len(onDisk) != 1 {
+		t.Errorf("%d early dump files on disk, want 1: %v", len(onDisk), onDisk)
+	}
+	if len(ended) != 1 {
+		t.Errorf("%d early-stall-ended records, want exactly 1", len(ended))
+	} else {
+		outcome := fmt.Sprint(ended[0]["outcome"])
+		waited, _ := ended[0]["durationMs"].(float64)
+		t.Logf("STALL_ENDED %s (durationMs=%.0f)", outcome, waited)
+		if !strings.HasPrefix(outcome, "pong after ") || waited < 10000 || waited > 15000 {
+			t.Errorf("the stall did not end with a pong 10 to 15 s after its oldest unanswered ping: %v", ended[0])
+		}
+	}
+	if hangs := renderRecordsOf(records, renderForensicsEventHang); len(hangs) > 0 || r.episode != 0 {
+		t.Errorf("a short stall opened a recovery episode (episode=%d, hang records=%d)", r.episode, len(hangs))
+	}
+	for _, msg := range []string{logRenavRequested, logDeadlinePassed, logRebuilding} {
+		if found := l.logs.lines(msg); len(found) > 0 {
+			t.Errorf("a short stall took a recovery action: %s %v", msg, found[0].attrs)
+		}
+	}
+	if l.w.chromium != old || liveBrowserPID(t, l.w) != pid {
+		t.Errorf("a short stall replaced the controller or the browser (browser %d now %d)", pid, liveBrowserPID(t, l.w))
+	}
+
+	// The slow pong is logged when its minute ends, so this can take a minute.
+	var slow []liveLogLine
+	l.main.pumpUntil(renderSlowPongWindow+2*renderPingInterval, func() bool {
+		slow = l.logs.lines(logSlowPong)
+		return len(slow) > 0
+	})
+	if len(slow) != 1 {
+		t.Errorf("%d %q lines, want 1", len(slow), logSlowPong)
+	} else {
+		latency, _ := strconv.Atoi(slow[0].attrs["latencyMs"])
+		t.Logf("SLOW_PONG %v", slow[0].attrs)
+		if latency < 10000 {
+			t.Errorf("the slowest pong of the stalled minute took %d ms, want at least 10000", latency)
+		}
+	}
+}
+
 func TestLiveBrowserStallCap(t *testing.T) {
 	c := startLiveRecoveryCase(t, "", liveOptions{})
 	w, r := c.l.w, &c.l.w.renderRecovery

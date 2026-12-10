@@ -249,7 +249,7 @@ func TestRenderRecoveryStateDrivesTermination(t *testing.T) {
 		r.start(terminationBase)
 		b := &fakeBrowser{id: 3, dies: true}
 		r.termination.hold(b)
-		episode, _ := r.beginEpisode()
+		episode, _ := r.beginEpisode(time.Now())
 		generation := r.termination.arm(episode)
 		r.endEpisode(terminationBase)
 		if result := r.termination.expire(generation, episode, terminationBase); result.outcome != renderTerminationStale || b.terminated != 0 {
@@ -282,7 +282,7 @@ func TestRenderRecoveryStateDrivesTermination(t *testing.T) {
 		r.start(terminationBase)
 		r.firstNavigationDone = true
 		in := renderStandDownInputs{hasHandle: true, controllerReady: true}
-		episode, _ := r.beginEpisode()
+		episode, _ := r.beginEpisode(time.Now())
 		r.termination.expire(r.termination.arm(episode), episode, terminationBase)
 		r.endEpisode(terminationBase)
 		if reason := r.standDownReasonAt(in, terminationBase.Add(time.Minute)); reason == "" {

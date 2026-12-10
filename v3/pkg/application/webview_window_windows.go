@@ -86,6 +86,9 @@ type windowsWebviewWindow struct {
 	// renderForensics tracks which recovery episode a minidump capture has
 	// already been taken for. Main-thread only. See renderforensics.go.
 	renderForensics renderForensicsState
+	// renderStallDump is closed once the early dump of the open stall is
+	// written; nil unless that stall got one. Main-thread only.
+	renderStallDump chan struct{}
 
 	// Window visibility management - robust fallback for issue #2861
 	showRequested        bool        // Track if show() was called before navigation completed

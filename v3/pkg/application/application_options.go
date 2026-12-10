@@ -352,10 +352,16 @@ type WindowsOptions struct {
 	//     module lists (not full memory). All dumps of one hang share the
 	//     same <utc> stamp. The dumps of the 3 most recent hangs are
 	//     retained; older hangs' dumps are deleted as new ones land.
+	//   - renderer-stall-<utc>-browser-pid<pid>.dmp: one minidump of the
+	//     browser process, written when two liveness pings in a row go
+	//     unanswered (about 10s), before any hang is declared and with no
+	//     recovery action. At most one per browser process per 10 minutes;
+	//     the 3 most recent are retained, separately from the hang dumps.
 	//   - render-hang-breadcrumbs.jsonl: an append-only flat-JSON log of the
 	//     hang (with a snapshot of the watchdog and host window state),
 	//     the dump attempts, what the deadline did to the browser process,
-	//     and the episode's outcome. It holds numbers,
+	//     and the episode's outcome; and of each early stall dump and how
+	//     that stall ended (a late answer, or a hang). It holds numbers,
 	//     flags and file names only. Capped at 256KB, oldest records dropped
 	//     first.
 	//

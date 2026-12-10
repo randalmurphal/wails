@@ -59,6 +59,12 @@ const (
 	renderForensicsDumpPrefix = "renderer-hang-"
 	renderForensicsDumpSuffix = ".dmp"
 
+	// renderForensicsStallDumpPrefix names the early dumps written for a
+	// stall. They are their own series with their own
+	// renderForensicsDumpKeep captures, so they can never evict a hang
+	// capture.
+	renderForensicsStallDumpPrefix = "renderer-stall-"
+
 	// renderForensicsPIDCooldown coalesces duplicate minidump requests for the
 	// same renderer PID when multiple windows hang simultaneously.
 	renderForensicsPIDCooldown = 10 * time.Second
@@ -71,6 +77,8 @@ const (
 	renderForensicsEventDump         = "dump"
 	renderForensicsEventEpisodeEnded = "episode-closed"
 	renderForensicsEventDeadline     = "recovery-deadline"
+	renderForensicsEventStall        = "early-stall"
+	renderForensicsEventStallEnded   = "early-stall-ended"
 )
 
 // renderProcessRole is what the dump decision reads, so that the decision
@@ -291,13 +299,13 @@ func renderPIDList(processes []renderForensicsProcess) string {
 }
 
 // renderDumpFileName is the name one dump gets:
-// renderer-hang-<stamp>-<kind>-pid<pid>.dmp. The stamp is the moment the
+// <prefix><stamp>-<kind>-pid<pid>.dmp, prefix being one dump series. The stamp is the moment the
 // capture started, shared by every dump of that capture, so it is also what
 // retention groups and orders by. It is UTC and sorts lexicographically, so
 // the directory listing is chronological too.
-func renderDumpFileName(now time.Time, kind string, pid uint32) string {
+func renderDumpFileName(prefix string, now time.Time, kind string, pid uint32) string {
 	return fmt.Sprintf("%s%s-%s-pid%d%s",
-		renderForensicsDumpPrefix,
+		prefix,
 		now.UTC().Format("20060102T150405.000Z"),
 		kind,
 		pid,
@@ -307,8 +315,8 @@ func renderDumpFileName(now time.Time, kind string, pid uint32) string {
 // createUniqueRenderDumpFile creates an exclusive minidump file under dir
 // without ever truncating an existing dump. Same-millisecond collisions for
 // the same PID receive a monotonic numeric suffix (-2, -3, ...).
-func createUniqueRenderDumpFile(dir string, now time.Time, kind string, pid uint32) (*os.File, string, error) {
-	base := renderDumpFileName(now, kind, pid)
+func createUniqueRenderDumpFile(dir, prefix string, now time.Time, kind string, pid uint32) (*os.File, string, error) {
+	base := renderDumpFileName(prefix, now, kind, pid)
 	stem := strings.TrimSuffix(base, renderForensicsDumpSuffix)
 	for attempt := 1; attempt <= 100; attempt++ {
 		name := base
@@ -360,12 +368,12 @@ func (l *renderForensicsPIDLimiter) claim(pid uint32, now time.Time) bool {
 	return true
 }
 
-// isRenderDumpFile reports whether name is one of ours. Retention is only
-// ever allowed to delete files this returns true for — the directory is
-// operator-visible and may well hold other things.
-func isRenderDumpFile(name string) bool {
-	return len(name) > len(renderForensicsDumpPrefix)+len(renderForensicsDumpSuffix) &&
-		strings.HasPrefix(name, renderForensicsDumpPrefix) &&
+// isRenderDumpFile reports whether name is one of ours, in the series named
+// by prefix. Retention is only ever allowed to delete files this returns true
+// for — the directory is operator-visible and may well hold other things.
+func isRenderDumpFile(name, prefix string) bool {
+	return len(name) > len(prefix)+len(renderForensicsDumpSuffix) &&
+		strings.HasPrefix(name, prefix) &&
 		strings.HasSuffix(name, renderForensicsDumpSuffix)
 }
 
@@ -373,8 +381,8 @@ func isRenderDumpFile(name string) bool {
 // stamp right after the prefix. Every dump one capture writes shares that
 // stamp, and older names (renderer-hang-<stamp>-pid<pid>.dmp) carry it in the
 // same place.
-func renderDumpCaptureKey(name string) string {
-	key, _, _ := strings.Cut(strings.TrimPrefix(name, renderForensicsDumpPrefix), "-")
+func renderDumpCaptureKey(name, prefix string) string {
+	key, _, _ := strings.Cut(strings.TrimPrefix(name, prefix), "-")
 	return key
 }
 
@@ -382,11 +390,11 @@ func renderDumpCaptureKey(name string) string {
 // captures remain, each with all of its files. Captures are ordered by their
 // stamp, which sorts chronologically, so file write times play no part. The
 // input is not mutated.
-func renderDumpsToEvict(names []string, keep int) []string {
+func renderDumpsToEvict(names []string, prefix string, keep int) []string {
 	keys := make([]string, 0, len(names))
 	seen := make(map[string]bool)
 	for _, name := range names {
-		if key := renderDumpCaptureKey(name); !seen[key] {
+		if key := renderDumpCaptureKey(name, prefix); !seen[key] {
 			seen[key] = true
 			keys = append(keys, key)
 		}
@@ -398,7 +406,7 @@ func renderDumpsToEvict(names []string, keep int) []string {
 	}
 	var evict []string
 	for _, name := range names {
-		if !kept[renderDumpCaptureKey(name)] {
+		if !kept[renderDumpCaptureKey(name, prefix)] {
 			evict = append(evict, name)
 		}
 	}

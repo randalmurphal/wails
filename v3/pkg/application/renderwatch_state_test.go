@@ -113,7 +113,7 @@ func (h *renderWatchHarness) nonPong() int {
 	}
 	sent := h.inFlight[0]
 	h.inFlight = nil
-	streak, counted := h.r.nonPongReceived(sent)
+	streak, counted := h.r.nonPongReceived(sent, h.now)
 	if !counted {
 		h.t.Fatalf("non-pong for outstanding serial %d was not counted", sent)
 	}
@@ -373,12 +373,12 @@ func TestRenderWatchStateNonPongForWrittenOffPingIsIgnored(t *testing.T) {
 	inFlight := h.inFlight
 
 	// The first completion writes all three off.
-	if streak, counted := h.r.nonPongReceived(inFlight[0]); !counted || streak != 1 {
+	if streak, counted := h.r.nonPongReceived(inFlight[0], h.now); !counted || streak != 1 {
 		t.Fatalf("first discard: streak=%d counted=%v, want 1/true", streak, counted)
 	}
 	// Its siblings say nothing new.
 	for _, serial := range inFlight[1:] {
-		streak, counted := h.r.nonPongReceived(serial)
+		streak, counted := h.r.nonPongReceived(serial, h.now)
 		if counted {
 			t.Fatalf("discard for already-written-off serial %d was counted", serial)
 		}
@@ -388,7 +388,7 @@ func TestRenderWatchStateNonPongForWrittenOffPingIsIgnored(t *testing.T) {
 	}
 	// And a completion for a serial that was never dispatched is not evidence
 	// of anything at all.
-	if _, counted := h.r.nonPongReceived(h.r.pingSerial + 100); counted {
+	if _, counted := h.r.nonPongReceived(h.r.pingSerial+100, h.now); counted {
 		t.Fatal("discard for a never-dispatched serial was counted")
 	}
 }
@@ -577,7 +577,7 @@ func TestRenderWatchStateStandDownConditions(t *testing.T) {
 		{
 			name: "recovery episode wins over everything",
 			setup: func(r *renderRecoveryState) {
-				r.beginEpisode()
+				r.beginEpisode(time.Now())
 				r.suspended = true
 			},
 			in:   renderStandDownInputs{},
@@ -761,7 +761,7 @@ func TestRenderWatchStateNavigateDeadlineIdentityGuard(t *testing.T) {
 	now := time.Date(2026, 8, 7, 12, 0, 0, 0, time.UTC)
 	r.start(now)
 
-	episode, opened := r.beginEpisode()
+	episode, opened := r.beginEpisode(time.Now())
 	if !opened {
 		t.Fatal("the first episode did not open")
 	}
@@ -770,7 +770,7 @@ func TestRenderWatchStateNavigateDeadlineIdentityGuard(t *testing.T) {
 	}
 	// A repeat hang signal inside an episode must not open a second one, or
 	// the rebuild could be postponed indefinitely.
-	if again, opened := r.beginEpisode(); opened || again != episode {
+	if again, opened := r.beginEpisode(time.Now()); opened || again != episode {
 		t.Fatalf("a second episode opened inside the first: %d, opened=%v", again, opened)
 	}
 	r.endEpisode(now)
@@ -778,7 +778,7 @@ func TestRenderWatchStateNavigateDeadlineIdentityGuard(t *testing.T) {
 		t.Fatal("a closed episode's deadline was accepted")
 	}
 	// Superseded by a later episode.
-	next, _ := r.beginEpisode()
+	next, _ := r.beginEpisode(time.Now())
 	if r.acceptNavigateDeadline(episode) {
 		t.Fatalf("episode %d's deadline was accepted while episode %d is open", episode, next)
 	}
@@ -816,7 +816,7 @@ func TestRenderWatchStateStartStopIdempotent(t *testing.T) {
 func TestRenderWatchStateEpisodeEndResetsDeadline(t *testing.T) {
 	h := newRenderWatchHarness(t)
 	h.runTicks(2, false)
-	h.r.beginEpisode()
+	h.r.beginEpisode(time.Now())
 	h.advance(time.Minute)
 
 	if !h.r.endEpisode(h.now) {
@@ -910,7 +910,7 @@ func TestWatchdogStandsDownWhileRecoveryPending(t *testing.T) {
 
 func TestRecoveryNavigationCorrelationRejectsFailedUnrelatedAndSuperseded(t *testing.T) {
 	h := newRenderWatchHarness(t)
-	ep, opened := h.r.beginEpisode()
+	ep, opened := h.r.beginEpisode(time.Now())
 	if !opened || ep == 0 {
 		t.Fatal("failed to open episode")
 	}
@@ -966,7 +966,7 @@ func TestRecoveryNavigationCorrelationRejectsFailedUnrelatedAndSuperseded(t *tes
 
 func TestRecoveryProbeConfirmsSlowLoadingLiveDocument(t *testing.T) {
 	h := newRenderWatchHarness(t)
-	ep, _ := h.r.beginEpisode()
+	ep, _ := h.r.beginEpisode(time.Now())
 	h.r.expectRecoveryNavigation()
 
 	// Before NavigationStarting fires, a probe cannot confirm recovery.
@@ -1128,7 +1128,7 @@ func TestRenderWatchStateIndicatorPaintedPerRebuildAttempt(t *testing.T) {
 // re-navigation started.
 func TestEpisodeNavigatedSurvivesTheEpisodeClosing(t *testing.T) {
 	h := newRenderWatchHarness(t)
-	first, _ := h.r.beginEpisode()
+	first, _ := h.r.beginEpisode(time.Now())
 	h.r.expectRecoveryNavigation()
 	if h.r.episodeNavigated(first) {
 		t.Fatal("reported a re-navigation before NavigationStarting")
@@ -1142,7 +1142,7 @@ func TestEpisodeNavigatedSurvivesTheEpisodeClosing(t *testing.T) {
 		t.Fatal("closed episode: lost that its re-navigation started")
 	}
 
-	second, _ := h.r.beginEpisode()
+	second, _ := h.r.beginEpisode(time.Now())
 	h.r.expectRecoveryNavigation()
 	h.r.endEpisode(h.now)
 	if h.r.episodeNavigated(second) {
