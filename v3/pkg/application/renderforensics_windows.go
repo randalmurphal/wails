@@ -26,15 +26,15 @@ import (
 // values to a goroutine that writes the breadcrumb and the dumps. The
 // goroutine is the whole point: the recovery escalation must proceed at its
 // own pace whether or not capture succeeds, and a MiniDumpWriteDump of a
-// wedged renderer can take seconds. If rebuildWebView's controller Close reaps
-// the process tree mid-dump the write fails, the failure is logged and
+// wedged renderer can take seconds. If the deadline terminates the browser
+// mid-dump the write fails, the failure is logged and
 // breadcrumbed, and the episode record is still on disk.
 
 // MINIDUMP_TYPE flags, from minidumpapiset.h. Only the four that matter for a
 // hang are set: what is wanted is every thread's stack and enough module
 // information to symbolise it, NOT the address space — MiniDumpWithFullMemory
 // on a renderer would be hundreds of megabytes and would take long enough that
-// the process would be reaped before the write finished.
+// the deadline could terminate the process before the write finished.
 const (
 	miniDumpNormal                = 0x00000000
 	miniDumpWithUnloadedModules   = 0x00000020
@@ -203,8 +203,8 @@ func appendCaptureError(existing, addition string) string {
 
 // runRenderHangCapture is the goroutine body: breadcrumb first, then dumps,
 // then retention. The breadcrumb goes down before any dump is attempted on
-// purpose — a dump can be killed halfway by the recovery reaping the process
-// tree, and the record of what was hung and why must survive that.
+// purpose — a dump can be cut off by the deadline terminating the browser,
+// and the record of what was hung and why must survive that.
 func runRenderHangCapture(capture renderHangCapture) {
 	if err := os.MkdirAll(capture.dir, 0o755); err != nil {
 		globalApplication.error("webview2: render-hang forensics directory is unusable (error %s)", renderErrorCode(err))

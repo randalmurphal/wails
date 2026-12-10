@@ -18,11 +18,11 @@ import (
 // Render-hang forensics — the decision half.
 //
 // When the render watchdog declares a hang (webview_window_windows_renderwatch.go)
-// the recovery escalation ends in a controller rebuild, and that rebuild's
-// Close reaps the whole WebView2 process tree — the wedged renderer with it.
+// the recovery escalation can end in terminating the WebView2 browser process,
+// which takes the wedged renderer with it.
 // Three incidents of this class have now been "recovered" by destroying the
 // only evidence of why the renderer wedged. Between the moment the hang is
-// declared and the moment the tree is reaped there is a window of at least
+// declared and that termination there is a window of at least
 // renderRecoveryNavigateDeadline (5s), and typically much more, in which the
 // renderer is stuck but its process is alive and dumpable. This is what fills
 // that window.

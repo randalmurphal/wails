@@ -756,35 +756,23 @@ func TestRenderWatchStateTickIdentityGuard(t *testing.T) {
 	}
 }
 
-func TestRenderWatchStateNavigateDeadlineIdentityGuard(t *testing.T) {
+func TestRenderWatchStateOneEpisodeAtATime(t *testing.T) {
 	var r renderRecoveryState
 	now := time.Date(2026, 8, 7, 12, 0, 0, 0, time.UTC)
 	r.start(now)
 
-	episode, opened := r.beginEpisode(time.Now())
+	episode, opened := r.beginEpisode(now)
 	if !opened {
 		t.Fatal("the first episode did not open")
 	}
-	if !r.acceptNavigateDeadline(episode) {
-		t.Fatal("the open episode's deadline was rejected")
-	}
 	// A repeat hang signal inside an episode must not open a second one, or
 	// the rebuild could be postponed indefinitely.
-	if again, opened := r.beginEpisode(time.Now()); opened || again != episode {
+	if again, opened := r.beginEpisode(now); opened || again != episode {
 		t.Fatalf("a second episode opened inside the first: %d, opened=%v", again, opened)
 	}
 	r.endEpisode(now)
-	if r.acceptNavigateDeadline(episode) {
-		t.Fatal("a closed episode's deadline was accepted")
-	}
-	// Superseded by a later episode.
-	next, _ := r.beginEpisode(time.Now())
-	if r.acceptNavigateDeadline(episode) {
-		t.Fatalf("episode %d's deadline was accepted while episode %d is open", episode, next)
-	}
-	r.stop()
-	if r.acceptNavigateDeadline(next) {
-		t.Fatal("a deadline was accepted after the watchdog stopped")
+	if next, opened := r.beginEpisode(now); !opened || next != episode+1 {
+		t.Fatalf("after the first closed, episode %d opened=%v, want %d", next, opened, episode+1)
 	}
 }
 

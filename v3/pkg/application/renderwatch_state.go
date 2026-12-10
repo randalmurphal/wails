@@ -13,8 +13,8 @@ import "time"
 // delegates every decision here.
 //
 // All state here is main-thread only: WebView2 raises its callbacks on the
-// message loop, and every timer callback hops back onto it with InvokeAsync
-// before touching anything. Nothing in this file takes a lock, and nothing in
+// message loop, and the ping and probe timer callbacks hop back onto it with
+// InvokeAsync before touching anything. Nothing in this file takes a lock, and nothing in
 // it may be called from another goroutine. The one exception is the
 // termination field, which the deadline timer's goroutine also uses and which
 // guards itself (renderwatch_terminate.go).
@@ -157,9 +157,9 @@ type renderRecoveryState struct {
 	pingTimer *time.Timer
 
 	// pingSerial is the serial of the most recently dispatched ping, and
-	// lastPongSerial the highest serial the renderer has answered. Each ping
-	// carries its serial as the script body and gets it back as the script
-	// result, so pongs correlate exactly — a completion left over from
+	// lastPongSerial the highest serial the renderer has answered. Each ping's
+	// completion handler keeps the serial it was sent with, so pongs
+	// correlate exactly — a completion left over from
 	// before a stand-down can never be mistaken for proof of current
 	// liveness. lastPongAt is when the renderer last proved it runs script.
 	pingSerial     uint64
@@ -345,14 +345,6 @@ func (r *renderRecoveryState) acceptTick(cycle uint64) bool {
 	return r.running && r.pingCycle == cycle
 }
 
-// acceptNavigateDeadline reports whether a navigate deadline that fired for
-// episode should still escalate. The deadline can have been cancelled, or
-// superseded by a later episode, while its callback was in flight to the main
-// thread.
-func (r *renderRecoveryState) acceptNavigateDeadline(episode uint64) bool {
-	return r.running && r.active && r.episode == episode
-}
-
 // pingTickInterval is how long the next tick should be armed for. See
 // renderStandDownPingInterval.
 func (r *renderRecoveryState) pingTickInterval() time.Duration {
@@ -396,13 +388,14 @@ type renderStandDownInputs struct {
 // pinging impossible — a suspended webview, which runs no script by design —
 // is state this host sets itself, and Windows cannot flip it underneath us.
 func (r *renderRecoveryState) standDownReasonAt(in renderStandDownInputs, now time.Time) string {
+	// A deadline could not terminate the browser, or the termination cap is
+	// reached: detecting another hang could only end the same way.
+	termination := r.termination.standDownReasonAt(now)
 	switch {
 	case r.active || in.recoveryPending:
 		return renderStandDownRecovering
-	case r.termination.standDownReasonAt(now) != "":
-		// A deadline could not terminate the browser, or the termination cap
-		// is reached: detecting another hang could only end the same way.
-		return r.termination.standDownReasonAt(now)
+	case termination != "":
+		return termination
 	case !in.hasHandle:
 		return renderStandDownNoHandle
 	case r.suspended:

@@ -36,8 +36,9 @@ import (
 // for a host-owned clock, which is what this file implements.
 //
 // All state here is main-thread only. WebView2 raises its callbacks on the
-// message loop, and every timer callback hops back onto it with InvokeAsync
-// before touching anything.
+// message loop, and the ping and probe timer callbacks hop back onto it with
+// InvokeAsync before touching anything. The recovery deadline acts on its own
+// goroutine, through the termination state only.
 
 // startRenderWatchdog brings the liveness watchdog up. Idempotent: the
 // window creates the watchdog once, and it outlives controller rebuilds
