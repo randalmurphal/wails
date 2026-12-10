@@ -82,6 +82,12 @@ jobs:
         run: |
           go test -count=1 -v -timeout 5m -tags webview2_recovery_test -run '^TestLiveRenderHangRebuild$' ./pkg/application
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Live browser process stall (experiment)
+        env:
+          WAILS_RENDER_FORENSICS_ARTIFACTS: ${{ runner.temp }}\render-forensics
+        run: |
+          go test -count=1 -v -timeout 10m -tags webview2_recovery_test -run '^TestLiveBrowserStall$' ./pkg/application
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Live controller recovery with injected failures
         run: ./scripts/test-webview2-recovery.ps1
       - name: Upload breadcrumb logs
