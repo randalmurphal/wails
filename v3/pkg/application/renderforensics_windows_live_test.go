@@ -234,7 +234,22 @@ func (l *liveWebview) resumeAll() int {
 // liveProbePage is the first page of the tests that need no server.
 const liveProbePage = "data:text/html,<p>render hang probe</p>"
 
+// liveOptions configures startLiveWebviewWith.
+type liveOptions struct {
+	firstURL         string
+	browserArgs      []string // WindowsOptions.AdditionalBrowserArgs
+	disabledFeatures []string // WindowsOptions.DisabledFeatures
+	// noWatchdog leaves the render watchdog off; the controller is shown and
+	// proven healthy by one script completion instead of a watchdog pong.
+	noWatchdog bool
+}
+
 func startLiveWebview(t *testing.T, firstURL string) *liveWebview {
+	t.Helper()
+	return startLiveWebviewWith(t, liveOptions{firstURL: firstURL})
+}
+
+func startLiveWebviewWith(t *testing.T, opts liveOptions) *liveWebview {
 	t.Helper()
 	w := newTestMenuWindow(t) // locks this goroutine to its OS thread
 	if err := windows.CoInitializeEx(0, windows.COINIT_APARTMENTTHREADED); err != nil {
@@ -262,8 +277,10 @@ func startLiveWebview(t *testing.T, firstURL string) *liveWebview {
 		Logger: slog.New(l.logs),
 		impl:   l.main,
 		options: Options{Windows: WindowsOptions{
-			WebviewUserDataPath: userData,
-			RenderForensicsDir:  forensicsDir,
+			WebviewUserDataPath:   userData,
+			RenderForensicsDir:    forensicsDir,
+			AdditionalBrowserArgs: opts.browserArgs,
+			DisabledFeatures:      opts.disabledFeatures,
 		}},
 	}
 	t.Cleanup(func() { globalApplication = previous })
@@ -282,7 +299,7 @@ func startLiveWebview(t *testing.T, firstURL string) *liveWebview {
 		}
 	}()
 
-	w.lastNavigatedURL = firstURL
+	w.lastNavigatedURL = opts.firstURL
 	w.chromium = w.newChromium()
 	if !w.setupChromium(true) {
 		t.Fatal("WebView2 controller setup failed; is a WebView2 Runtime installed on this machine?")
@@ -298,11 +315,28 @@ func startLiveWebview(t *testing.T, firstURL string) *liveWebview {
 			fn()
 		}
 	})
-	w.startRenderWatchdog()
+	if !opts.noWatchdog {
+		w.startRenderWatchdog()
+	}
 
 	r := &w.renderRecovery
 	if !l.main.pumpUntil(30*time.Second, func() bool { return r.firstNavigationDone }) {
 		t.Fatal("the first navigation never committed, so the watchdog never armed")
+	}
+	if opts.noWatchdog {
+		if err := w.chromium.Show(); err != nil {
+			t.Fatalf("controller Show: %v", err)
+		}
+		answered := false
+		if err := w.chromium.EvalWithCompletion("1", func(errorCode uintptr, result string) {
+			answered = errorCode == 0 && result == "1"
+		}); err != nil {
+			t.Fatalf("ExecuteScript: %v", err)
+		}
+		if !l.main.pumpUntil(30*time.Second, func() bool { return answered }) {
+			t.Fatal("the healthy page never completed a script")
+		}
+		return l
 	}
 	// The watchdog must see the renderer answer before the hang, or a hang
 	// declared later proves nothing about the suspension.
@@ -928,6 +962,18 @@ func (p *webviewProcessTracker) startedSince(since time.Time) []trackedProcess {
 		}
 	}
 	return found
+}
+
+// terminateAll terminates every tracked process that is still running.
+func (p *webviewProcessTracker) terminateAll() {
+	p.sweep()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, h := range p.handles {
+		if event, _ := windows.WaitForSingleObject(h, 0); event != windows.WAIT_OBJECT_0 {
+			_ = windows.TerminateProcess(h, 1)
+		}
+	}
 }
 
 // finish waits up to grace for every tracked process to exit, terminates any
