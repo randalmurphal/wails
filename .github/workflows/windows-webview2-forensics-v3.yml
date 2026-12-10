@@ -86,7 +86,7 @@ jobs:
         env:
           WAILS_RENDER_FORENSICS_ARTIFACTS: ${{ runner.temp }}\render-forensics
         run: |
-          go test -count=1 -v -timeout 10m -tags webview2_recovery_test -run '^TestLiveBrowserStall$' ./pkg/application
+          go test -count=1 -v -timeout 20m -tags webview2_recovery_test -run '^TestLiveBrowserStall$' ./pkg/application
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Live controller recovery with injected failures
         run: ./scripts/test-webview2-recovery.ps1

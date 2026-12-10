@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -23,6 +24,7 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/coder/websocket"
 	"github.com/wailsapp/wails/v3/internal/webview2/pkg/edge"
 	"github.com/wailsapp/wails/v3/pkg/w32"
 	"golang.org/x/sys/windows"
@@ -229,7 +231,10 @@ func (l *liveWebview) resumeAll() int {
 	return len(handles)
 }
 
-func startLiveWebview(t *testing.T) *liveWebview {
+// liveProbePage is the first page of the tests that need no server.
+const liveProbePage = "data:text/html,<p>render hang probe</p>"
+
+func startLiveWebview(t *testing.T, firstURL string) *liveWebview {
 	t.Helper()
 	w := newTestMenuWindow(t) // locks this goroutine to its OS thread
 	if err := windows.CoInitializeEx(0, windows.COINIT_APARTMENTTHREADED); err != nil {
@@ -277,7 +282,7 @@ func startLiveWebview(t *testing.T) *liveWebview {
 		}
 	}()
 
-	w.lastNavigatedURL = "data:text/html,<p>render hang probe</p>"
+	w.lastNavigatedURL = firstURL
 	w.chromium = w.newChromium()
 	if !w.setupChromium(true) {
 		t.Fatal("WebView2 controller setup failed; is a WebView2 Runtime installed on this machine?")
@@ -396,7 +401,7 @@ func recordNumber(v any) string {
 // dumps the browser, renderer and GPU processes, browser first, before the
 // recovery closes the episode. The window is never shown.
 func TestLiveRenderHangCapture(t *testing.T) {
-	l := startLiveWebview(t)
+	l := startLiveWebview(t, liveProbePage)
 	r := &l.w.renderRecovery
 	listed := l.suspendRenderers(t)
 	suspendedAt := time.Now()
@@ -571,7 +576,7 @@ var observedProcessState = regexp.MustCompile(`^(running|exited 0x[0-9a-f]{8}|un
 // that the rebuilt controller loads the page and answers the watchdog. The
 // window is never shown.
 func TestLiveRenderHangRebuild(t *testing.T) {
-	l := startLiveWebview(t)
+	l := startLiveWebview(t, liveProbePage)
 	w, r := l.w, &l.w.renderRecovery
 	server := startHoldingServer(t)
 	// Requests read before the rebuild starts are the re-navigation's and are
@@ -724,6 +729,7 @@ var (
 	testUser32       = windows.NewLazySystemDLL("user32.dll")
 	procSetTimer     = testUser32.NewProc("SetTimer")
 	procKillTimer    = testUser32.NewProc("KillTimer")
+	procFindWindowEx = testUser32.NewProc("FindWindowExW")
 	heartbeatOnce    sync.Once
 	heartbeatTimerFn uintptr
 	heartbeatAt      atomic.Int64 // unix nanoseconds of the last tick
@@ -745,17 +751,103 @@ func startMainThreadHeartbeat(t *testing.T) {
 	t.Cleanup(func() { _, _, _ = procKillTimer.Call(0, id) })
 }
 
-// goroutineStack returns the stack of the goroutine whose trace contains
-// marker, or every goroutine's when none does.
-func goroutineStack(marker string) string {
+// currentGoroutineID returns the id of the calling goroutine, as the
+// goroutine dump prints it.
+func currentGoroutineID() string {
+	buf := make([]byte, 64)
+	return strings.Fields(string(buf[:runtime.Stack(buf, false)]))[1]
+}
+
+// goroutineStackOf returns the stack of the goroutine with this id.
+func goroutineStackOf(id string) string {
 	buf := make([]byte, 1<<20)
-	all := string(buf[:runtime.Stack(buf, true)])
-	for _, g := range strings.Split(all, "\n\n") {
-		if strings.Contains(g, marker) {
+	prefix := "goroutine " + id + " ["
+	for _, g := range strings.Split(string(buf[:runtime.Stack(buf, true)]), "\n\n") {
+		if strings.HasPrefix(g, prefix) {
 			return g
 		}
 	}
-	return all
+	return "goroutine " + id + " is not in the dump"
+}
+
+// Window enumeration runs on the calling thread; the callback appends here.
+var (
+	windowCollectOnce sync.Once
+	windowCollectFn   uintptr
+	collectedWindows  []windows.HWND
+)
+
+func collectWindows(enumerate func(fn uintptr)) []windows.HWND {
+	windowCollectOnce.Do(func() {
+		windowCollectFn = windows.NewCallback(func(hwnd, _ uintptr) uintptr {
+			collectedWindows = append(collectedWindows, windows.HWND(hwnd))
+			return 1
+		})
+	})
+	collectedWindows = nil
+	enumerate(windowCollectFn)
+	found := collectedWindows
+	collectedWindows = nil
+	return found
+}
+
+// processWindowThreads counts, per thread of pid, the windows that thread
+// owns: top-level windows and all their descendants, and message-only
+// windows. hostChildren counts the same for the windows under host.
+func processWindowThreads(pid uint32, host windows.HWND) (owned, hostChildren map[uint32]int) {
+	all := map[windows.HWND]bool{}
+	for _, top := range collectWindows(func(fn uintptr) { _ = windows.EnumWindows(fn, nil) }) {
+		all[top] = true
+		for _, child := range collectWindows(func(fn uintptr) { windows.EnumChildWindows(top, fn, nil) }) {
+			all[child] = true
+		}
+	}
+	const hwndMessage = ^uintptr(2) // HWND_MESSAGE, (HWND)-3
+	for prev := uintptr(0); ; {
+		next, _, _ := procFindWindowEx.Call(hwndMessage, prev, 0, 0)
+		if next == 0 {
+			break
+		}
+		all[windows.HWND(next)] = true
+		prev = next
+	}
+	count := func(hwnds map[windows.HWND]bool) map[uint32]int {
+		perThread := map[uint32]int{}
+		for hwnd := range hwnds {
+			var owner uint32
+			if tid, err := windows.GetWindowThreadProcessId(hwnd, &owner); err == nil && owner == pid {
+				perThread[tid]++
+			}
+		}
+		return perThread
+	}
+	under := map[windows.HWND]bool{}
+	for _, child := range collectWindows(func(fn uintptr) { windows.EnumChildWindows(host, fn, nil) }) {
+		under[child] = true
+	}
+	return count(all), count(under)
+}
+
+func formatThreadCounts(perThread map[uint32]int) string {
+	var parts []string
+	for tid, n := range perThread {
+		parts = append(parts, fmt.Sprintf("%d:%d", tid, n))
+	}
+	sort.Strings(parts)
+	return strings.Join(parts, ",")
+}
+
+// suspendThread suspends one thread and returns its handle.
+func suspendThread(tid uint32) (windows.Handle, error) {
+	thread, err := windows.OpenThread(windows.THREAD_SUSPEND_RESUME, false, tid)
+	if err != nil {
+		return 0, fmt.Errorf("OpenThread(THREAD_SUSPEND_RESUME) refused for thread %d: %w", tid, err)
+	}
+	if count, _, callErr := procSuspendThread.Call(uintptr(thread)); count == 0xFFFFFFFF {
+		windows.CloseHandle(thread)
+		return 0, fmt.Errorf("SuspendThread refused for thread %d: %w", tid, callErr)
+	}
+	return thread, nil
 }
 
 // webviewProcessTracker holds a handle to every WebView2 process this test
@@ -765,25 +857,32 @@ func goroutineStack(marker string) string {
 type webviewProcessTracker struct {
 	mu      sync.Mutex
 	handles map[uint32]windows.Handle
+	seen    []trackedProcess
+}
+
+type trackedProcess struct {
+	pid, parent uint32
+	at          time.Time
 }
 
 func newWebviewProcessTracker() *webviewProcessTracker {
 	return &webviewProcessTracker{handles: map[uint32]windows.Handle{}}
 }
 
-func (p *webviewProcessTracker) add(pid uint32) {
+func (p *webviewProcessTracker) add(pid, parent uint32) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.addLocked(pid)
+	p.addLocked(pid, parent)
 }
 
-func (p *webviewProcessTracker) addLocked(pid uint32) {
+func (p *webviewProcessTracker) addLocked(pid, parent uint32) {
 	if _, ok := p.handles[pid]; ok || pid == 0 {
 		return
 	}
 	h, err := windows.OpenProcess(windows.SYNCHRONIZE|windows.PROCESS_TERMINATE|windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
 	if err == nil {
 		p.handles[pid] = h
+		p.seen = append(p.seen, trackedProcess{pid: pid, parent: parent, at: time.Now()})
 	}
 }
 
@@ -811,11 +910,24 @@ func (p *webviewProcessTracker) sweep() {
 			_, known := p.handles[e.ProcessID]
 			_, parentKnown := p.handles[e.ParentProcessID]
 			if !known && (e.ParentProcessID == self || parentKnown) {
-				p.addLocked(e.ProcessID)
+				p.addLocked(e.ProcessID, e.ParentProcessID)
 				_, added = p.handles[e.ProcessID]
 			}
 		}
 	}
+}
+
+// startedSince returns the processes first seen at or after since.
+func (p *webviewProcessTracker) startedSince(since time.Time) []trackedProcess {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	var found []trackedProcess
+	for _, seen := range p.seen {
+		if !seen.at.Before(since) {
+			found = append(found, seen)
+		}
+	}
+	return found
 }
 
 // finish waits up to grace for every tracked process to exit, terminates any
@@ -844,6 +956,82 @@ func (p *webviewProcessTracker) finish(t *testing.T, grace time.Duration) (survi
 	return survivors
 }
 
+// socketPageServer serves a page that opens a websocket back to the server,
+// and records when each websocket opens and how it ends.
+type socketPageServer struct {
+	url    string
+	server *http.Server
+	mu     sync.Mutex
+	conns  []*websocket.Conn
+	events []socketEvent
+}
+
+type socketEvent struct {
+	conn int
+	at   time.Time
+	what string
+}
+
+const socketPage = `<!doctype html><p>browser stall probe</p><script>window.probeSocket = new WebSocket("ws://" + location.host + "/ws")</script>`
+
+func startSocketPageServer(t *testing.T) *socketPageServer {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("loopback listener: %v", err)
+	}
+	s := &socketPageServer{url: "http://" + listener.Addr().String() + "/"}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = io.WriteString(w, socketPage)
+	})
+	mux.HandleFunc("/ws", func(w http.ResponseWriter, r *http.Request) {
+		c, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		s.mu.Lock()
+		s.conns = append(s.conns, c)
+		id := len(s.conns)
+		s.events = append(s.events, socketEvent{id, time.Now(), "opened"})
+		s.mu.Unlock()
+		for {
+			if _, _, err := c.Read(context.Background()); err != nil {
+				what := fmt.Sprintf("ended without a close frame: %v", err)
+				if code := websocket.CloseStatus(err); code != -1 {
+					what = fmt.Sprintf("closed by the page with close frame code=%d", code)
+				}
+				s.mu.Lock()
+				s.events = append(s.events, socketEvent{id, time.Now(), what})
+				s.mu.Unlock()
+				return
+			}
+		}
+	})
+	s.server = &http.Server{Handler: mux}
+	go func() { _ = s.server.Serve(listener) }()
+	t.Cleanup(func() {
+		_ = s.server.Close()
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		for _, c := range s.conns {
+			_ = c.CloseNow()
+		}
+	})
+	return s
+}
+
+func (s *socketPageServer) snapshot() []socketEvent {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]socketEvent(nil), s.events...)
+}
+
 // The log lines the browser-stall test reports, by label.
 var browserStallMarks = []struct {
 	label string
@@ -861,23 +1049,40 @@ var browserStallMarks = []struct {
 
 const giveUpText = "consecutive recovery attempts have not restored the webview"
 
+// browserStallCase is one way of stalling the browser process, and one point
+// at which the old browser process is terminated.
+type browserStallCase struct {
+	name string
+	// uiThreadOnly suspends only the browser thread that owns its windows;
+	// otherwise every browser thread is suspended.
+	uiThreadOnly bool
+	// terminateBeforeDeadline terminates the old browser once the hang
+	// capture has written its dumps, before the re-navigation deadline can
+	// start a rebuild; otherwise it is terminated once a rebuild is stuck.
+	terminateBeforeDeadline bool
+}
+
 // browserStallObserver runs off the main thread while the browser process is
-// suspended. It reports main-thread stalls, and takes the one action that ends
-// the experiment: it terminates the old browser once the rebuild is stuck, or
-// resumes it if the main thread stops pumping altogether.
+// stalled. It records main-thread stalls, and terminates the old browser at
+// the case's point. If the main thread stops pumping for 30s it terminates
+// the browser then; if that does not free it within another 30s, it resumes
+// the suspended threads so the test can end.
 type browserStallObserver struct {
 	t         *testing.T
+	c         browserStallCase
 	l         *liveWebview
 	tracker   *webviewProcessTracker
-	start     time.Time // when the browser was suspended
+	mainID    string // the test goroutine, locked to the main thread
+	start     time.Time
 	browser   windows.Handle
 	browserID uint32
 	stop      chan struct{}
 	done      sync.WaitGroup
 
 	mu       sync.Mutex
-	action   string // "terminated" or "resumed" once taken
+	action   string // what ended the stall, once something did
 	actionAt time.Time
+	stalls   []string
 }
 
 func (o *browserStallObserver) since(at time.Time) string {
@@ -896,9 +1101,43 @@ func (o *browserStallObserver) take(action string) {
 	o.mu.Unlock()
 }
 
+func (o *browserStallObserver) terminate(why string) {
+	o.t.Logf("TERMINATING %s: %s; main thread stack:\n%s", o.since(time.Now()), why, goroutineStackOf(o.mainID))
+	o.take("terminated")
+	err := windows.TerminateProcess(o.browser, 1)
+	event, _ := windows.WaitForSingleObject(o.browser, 5000)
+	o.t.Logf("BROWSER_TERMINATED %s pid=%d terminateResult=%s exitedWithin5s=%v",
+		o.since(time.Now()), o.browserID, renderErrorCode(err), event == windows.WAIT_OBJECT_0)
+}
+
 // trigger reports why the old browser should be terminated now, or "".
 func (o *browserStallObserver) trigger(now time.Time) string {
 	logs := o.l.logs
+	if now.Sub(o.start) > 200*time.Second {
+		return "200s passed since the stall began"
+	}
+	if o.c.terminateBeforeDeadline {
+		hang := logs.matching(func(line liveLogLine) bool { return browserStallMarks[0].match.MatchString(line.msg) })
+		if len(hang) == 0 {
+			return ""
+		}
+		_, records := readLiveBreadcrumb(o.l.dir)
+		if record := firstRenderRecord(records, renderForensicsEventHang); record != nil {
+			targets, dumps := len(strings.Fields(fmt.Sprint(record["dumpTargets"]))), 0
+			for _, r := range records {
+				if r["event"] == renderForensicsEventDump {
+					dumps++
+				}
+			}
+			if dumps == targets {
+				return "the hang capture wrote all its dumps"
+			}
+		}
+		if now.Sub(hang[0].at) > 3*time.Second {
+			return "3s passed since the hang was declared"
+		}
+		return ""
+	}
 	rebuilds := logs.lines(logRebuilding)
 	attempts := logs.lines(logAttemptFinished)
 	for _, attempt := range attempts {
@@ -912,9 +1151,6 @@ func (o *browserStallObserver) trigger(now time.Time) string {
 	if n := len(rebuilds); n >= 2 && len(attempts) < n && now.Sub(rebuilds[n-1].at) > 15*time.Second {
 		return fmt.Sprintf("rebuild attempt %d has not finished %s after it started", n, now.Sub(rebuilds[n-1].at).Round(time.Second))
 	}
-	if now.Sub(o.start) > 200*time.Second {
-		return "200s passed since the suspension"
-	}
 	return ""
 }
 
@@ -922,59 +1158,73 @@ func (o *browserStallObserver) run() {
 	defer o.done.Done()
 	tick := time.NewTicker(100 * time.Millisecond)
 	defer tick.Stop()
-	stalled := false
+	var stalledSince time.Time
 	for i := 0; ; i++ {
 		select {
 		case <-o.stop:
+			if !stalledSince.IsZero() {
+				o.mu.Lock()
+				o.stalls = append(o.stalls, fmt.Sprintf("%s..(still stalled)", o.since(stalledSince)))
+				o.mu.Unlock()
+			}
 			return
 		case <-tick.C:
 		}
 		now := time.Now()
-		if i%20 == 0 {
+		if i%10 == 0 {
 			o.tracker.sweep()
 		}
 		last := time.Unix(0, heartbeatAt.Load())
 		stale := now.Sub(last)
 		switch {
-		case stale > 3*time.Second && !stalled:
-			stalled = true
+		case stale > 3*time.Second && stalledSince.IsZero():
+			stalledSince = last
 			o.t.Logf("MAIN_THREAD_STALL %s: the main thread has not pumped since %s; its stack:\n%s",
-				o.since(now), o.since(last), goroutineStack("TestLiveBrowserStall"))
-		case stale < time.Second && stalled:
-			stalled = false
+				o.since(now), o.since(last), goroutineStackOf(o.mainID))
+		case stale < time.Second && !stalledSince.IsZero():
+			o.mu.Lock()
+			o.stalls = append(o.stalls, fmt.Sprintf("%s..%s", o.since(stalledSince), o.since(now)))
+			o.mu.Unlock()
+			stalledSince = time.Time{}
 			o.t.Logf("MAIN_THREAD_PUMPING %s again", o.since(now))
 		}
-		if action, _ := o.taken(); action != "" {
-			continue
-		}
-		if stale > 30*time.Second {
-			o.t.Logf("MAIN_THREAD_BLOCKED %s: no pumping for %s; resuming the browser's threads so the test can end",
-				o.since(now), stale.Round(time.Second))
+		action, actionAt := o.taken()
+		switch {
+		case action == "" && stale > 30*time.Second:
+			o.terminate(fmt.Sprintf("the main thread has not pumped for %s", stale.Round(time.Second)))
+		case action == "":
+			if why := o.trigger(now); why != "" {
+				o.terminate(why)
+			}
+		case action == "terminated" && stale > 30*time.Second && now.Sub(actionAt) > 30*time.Second:
 			o.take("resumed")
-			o.t.Logf("BROWSER_RESUMED %s threads=%d", o.since(time.Now()), o.l.resumeAll())
-			continue
-		}
-		if why := o.trigger(now); why != "" {
-			o.t.Logf("PHASE_TWO %s: %s; main thread stack:\n%s", o.since(now), why, goroutineStack("TestLiveBrowserStall"))
-			o.take("terminated")
-			err := windows.TerminateProcess(o.browser, 1)
-			event, _ := windows.WaitForSingleObject(o.browser, 5000)
-			o.t.Logf("BROWSER_TERMINATED %s pid=%d terminateResult=%s exitedWithin5s=%v",
-				o.since(time.Now()), o.browserID, renderErrorCode(err), event == windows.WAIT_OBJECT_0)
+			o.t.Logf("BROWSER_RESUMED %s threads=%d: the main thread stayed blocked 30s after the termination",
+				o.since(time.Now()), o.l.resumeAll())
 		}
 	}
 }
 
 // TestLiveBrowserStall is an experiment that reports what the current code
-// does when the WebView2 browser process stops servicing its controller. It
-// suspends every thread of the browser process (the renderer keeps running),
-// lets the watchdog, the hang capture and the rebuild run, then terminates
-// the old browser while the rebuild waits on it and records whether recovery
-// reaches a working controller. It asserts only what makes the run
-// meaningful; everything else is printed as single lines with times relative
-// to the suspension. The window is never shown.
+// does when the WebView2 browser process stops servicing its controller. Each
+// case stalls the browser process, fully or only its window-owning thread,
+// and terminates it at one point: before the re-navigation deadline, or once
+// the rebuild is stuck. It asserts only what makes a run meaningful and that
+// nothing is left behind; everything else is printed as single lines, with
+// times relative to the start of the stall. The window is never shown.
 func TestLiveBrowserStall(t *testing.T) {
-	l := startLiveWebview(t)
+	for _, c := range []browserStallCase{
+		{name: "all-threads/terminate-when-rebuild-stuck"},
+		{name: "ui-thread/terminate-when-rebuild-stuck", uiThreadOnly: true},
+		{name: "all-threads/terminate-before-deadline", terminateBeforeDeadline: true},
+		{name: "ui-thread/terminate-before-deadline", uiThreadOnly: true, terminateBeforeDeadline: true},
+	} {
+		t.Run(c.name, func(t *testing.T) { runBrowserStallCase(t, c) })
+	}
+}
+
+func runBrowserStallCase(t *testing.T, c browserStallCase) {
+	pages := startSocketPageServer(t) // registered first, so it outlives the controller
+	l := startLiveWebview(t, pages.url)
 	w, r := l.w, &l.w.renderRecovery
 	tracker := newWebviewProcessTracker()
 	// Runs after the controller closed and every suspended thread resumed.
@@ -984,6 +1234,9 @@ func TestLiveBrowserStall(t *testing.T) {
 		}
 	})
 	startMainThreadHeartbeat(t)
+	if !l.main.pumpUntil(10*time.Second, func() bool { return len(pages.snapshot()) > 0 }) {
+		t.Fatalf("the page never opened its websocket")
+	}
 
 	infos, err := w.chromium.ProcessInfos()
 	if err != nil {
@@ -992,7 +1245,7 @@ func TestLiveBrowserStall(t *testing.T) {
 	var browserID uint32
 	var listed []string
 	for _, info := range infos {
-		tracker.add(info.ProcessID)
+		tracker.add(info.ProcessID, 0)
 		listed = append(listed, fmt.Sprintf("%s:%d", info.Kind, info.ProcessID))
 		if info.Kind == edge.COREWEBVIEW2_PROCESS_KIND_BROWSER {
 			browserID = info.ProcessID
@@ -1007,16 +1260,50 @@ func TestLiveBrowserStall(t *testing.T) {
 		t.Fatalf("cannot open the browser process to terminate it later: %v", err)
 	}
 	defer windows.CloseHandle(browser)
-	handles, err := suspendProcessThreads(browserID)
-	if err != nil {
-		t.Fatalf("cannot suspend the browser process: %v", err)
-	}
-	l.addSuspended(handles)
-	start := time.Now()
-	since := func(at time.Time) string { return fmt.Sprintf("+%.3fs", at.Sub(start).Seconds()) }
-	t.Logf("BROWSER_SUSPENDED +0.000s pid=%d threads=%d processes: %s", browserID, len(handles), strings.Join(listed, " "))
 
-	o := &browserStallObserver{t: t, l: l, tracker: tracker, start: start, browser: browser, browserID: browserID, stop: make(chan struct{})}
+	var start time.Time
+	if c.uiThreadOnly {
+		owned, hostChildren := processWindowThreads(browserID, windows.HWND(w.hwnd))
+		t.Logf("BROWSER_WINDOW_THREADS pid=%d owned(tid:windows)=%s underHostWindow(tid:windows)=%s",
+			browserID, formatThreadCounts(owned), formatThreadCounts(hostChildren))
+		// The thread that owns the controller's window under the host window
+		// is the one the host talks to; without one, the thread owning the
+		// most windows.
+		var ui uint32
+		for _, counts := range []map[uint32]int{hostChildren, owned} {
+			for tid, n := range counts {
+				if ui == 0 || n > counts[ui] {
+					ui = tid
+				}
+			}
+			if ui != 0 {
+				break
+			}
+		}
+		if ui == 0 {
+			t.Fatalf("no thread of browser process %d owns a window, so there is no UI thread to suspend", browserID)
+		}
+		handle, err := suspendThread(ui)
+		if err != nil {
+			t.Fatalf("cannot suspend the browser's UI thread: %v", err)
+		}
+		l.addSuspended([]windows.Handle{handle})
+		start = time.Now()
+		t.Logf("BROWSER_UI_THREAD_SUSPENDED +0.000s pid=%d tid=%d ownsWindows=%d underHostWindow=%d processes: %s",
+			browserID, ui, owned[ui], hostChildren[ui], strings.Join(listed, " "))
+	} else {
+		handles, err := suspendProcessThreads(browserID)
+		if err != nil {
+			t.Fatalf("cannot suspend the browser process: %v", err)
+		}
+		l.addSuspended(handles)
+		start = time.Now()
+		t.Logf("BROWSER_SUSPENDED +0.000s pid=%d threads=%d processes: %s", browserID, len(handles), strings.Join(listed, " "))
+	}
+	since := func(at time.Time) string { return fmt.Sprintf("+%.3fs", at.Sub(start).Seconds()) }
+
+	o := &browserStallObserver{t: t, c: c, l: l, tracker: tracker, mainID: currentGoroutineID(), start: start,
+		browser: browser, browserID: browserID, stop: make(chan struct{})}
 	o.done.Add(1)
 	go o.run()
 	stopObserver := func() {
@@ -1066,7 +1353,7 @@ func TestLiveBrowserStall(t *testing.T) {
 
 	action, actionAt := o.taken()
 	if action == "" {
-		t.Errorf("the observer took no action within the test's bound, so phase two never ran")
+		t.Errorf("the observer took no action within the test's bound, so the stall never ended")
 	}
 	if recovered && r.lastPongAt.After(actionAt) {
 		t.Logf("RECOVERED %s: pong serial=%d, %s after the browser was %s",
@@ -1076,7 +1363,7 @@ func TestLiveBrowserStall(t *testing.T) {
 		} else {
 			listed = nil
 			for _, info := range infos {
-				tracker.add(info.ProcessID)
+				tracker.add(info.ProcessID, 0)
 				listed = append(listed, fmt.Sprintf("%s:%d", info.Kind, info.ProcessID))
 				if info.Kind == edge.COREWEBVIEW2_PROCESS_KIND_BROWSER {
 					t.Logf("NEW_BROWSER pid=%d sameAsOld=%v", info.ProcessID, info.ProcessID == browserID)
@@ -1085,20 +1372,47 @@ func TestLiveBrowserStall(t *testing.T) {
 			t.Logf("NEW_BROWSER processes: %s", strings.Join(listed, " "))
 		}
 	} else {
-		t.Logf("RECOVERED none: no pong after the browser was %s (action %s; watchdog: active=%v episode=%d rebuildInFlight=%v firstNavigationDone=%v pingSerial=%d lastPongSerial=%d attempts=%d)",
+		t.Logf("RECOVERED none: no pong after the browser was %s %s (watchdog: active=%v episode=%d rebuildInFlight=%v firstNavigationDone=%v pingSerial=%d lastPongSerial=%d attempts=%d)",
 			action, since(actionAt), r.active, r.episode, r.rebuildInFlight, r.firstNavigationDone, r.pingSerial, r.lastPongSerial, w.webviewRecoveryAttempts)
 	}
 
-	// The marked log lines, then the breadcrumb, then everything logged.
+	o.mu.Lock()
+	t.Logf("MAIN_THREAD_STALLS [%s] (3s or longer without pumping)", strings.Join(o.stalls, " "))
+	o.mu.Unlock()
+	if action != "" {
+		t.Logf("STALL_ENDED_BY %s %s", action, since(actionAt))
+	}
 	hangLines := l.logs.matching(func(line liveLogLine) bool { return browserStallMarks[0].match.MatchString(line.msg) })
 	captureLines := l.logs.matching(func(line liveLogLine) bool { return browserStallMarks[1].match.MatchString(line.msg) })
 	navigateLines := l.logs.lines(logRenavRequested)
+	rebuildLines := l.logs.lines(logRebuilding)
 	if len(hangLines) > 0 && len(captureLines) > 0 {
 		t.Logf("CAPTURE_CALLS_MS %d (BrowserProcessID and the process enumeration, between the hang line and the capture line)",
 			captureLines[0].at.Sub(hangLines[0].at).Milliseconds())
 	}
 	if len(captureLines) > 0 && len(navigateLines) > 0 {
 		t.Logf("NAVIGATE_CALL_MS %d (from the capture line to the re-navigation line)", navigateLines[0].at.Sub(captureLines[0].at).Milliseconds())
+	}
+	for _, event := range pages.snapshot() {
+		relative := ""
+		if len(rebuildLines) > 0 {
+			relative += fmt.Sprintf("; %dms after the first rebuilding-controller line", event.at.Sub(rebuildLines[0].at).Milliseconds())
+		}
+		if action != "" {
+			relative += fmt.Sprintf("; %dms after the browser was %s", event.at.Sub(actionAt).Milliseconds(), action)
+		}
+		t.Logf("WEBSOCKET conn=%d %s %s%s", event.conn, since(event.at), event.what, relative)
+	}
+	self := uint32(os.Getpid())
+	for _, p := range tracker.startedSince(start) {
+		kind := "child of " + strconv.FormatUint(uint64(p.parent), 10)
+		switch p.parent {
+		case 0:
+			kind = "listed by WebView2"
+		case self:
+			kind = "started by this test process (a browser process)"
+		}
+		t.Logf("PROCESS_STARTED pid=%d first seen %s, %s (seen by a sweep every 1s)", p.pid, since(p.at), kind)
 	}
 	for _, mark := range browserStallMarks {
 		for _, line := range l.logs.matching(func(line liveLogLine) bool { return mark.match.MatchString(line.msg) }) {
@@ -1108,7 +1422,7 @@ func TestLiveBrowserStall(t *testing.T) {
 	lines, records := readLiveBreadcrumb(l.dir)
 	for i, record := range records {
 		if record["event"] == renderForensicsEventHang {
-			t.Logf("HANG_RECORD browserPid=%s matchesSuspended=%v", recordNumber(record["browserPid"]),
+			t.Logf("HANG_RECORD browserPid=%s matchesStalled=%v", recordNumber(record["browserPid"]),
 				recordNumber(record["browserPid"]) == strconv.FormatUint(uint64(browserID), 10))
 		}
 		t.Logf("BREADCRUMB %s", lines[i])
