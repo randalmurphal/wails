@@ -576,15 +576,17 @@ func TestLiveRenderHangCapture(t *testing.T) {
 	}
 }
 
-// holdingServer is a loopback HTTP server. It never answers a request it read
-// before release, and keeps that connection open until the test ends; it
-// answers every request read after release with a small page.
+// holdingServer is a loopback HTTP server. It never answers the first request
+// it reads, and keeps that connection open until the test ends. Every later
+// request waits for release and is then answered with a small page, so a
+// request that arrives before the (asynchronous) release is not lost.
 type holdingServer struct {
 	url      string
 	listener net.Listener
 	released chan struct{}
+	closed   chan struct{}
 	once     sync.Once
-	held     atomic.Int32
+	held     atomic.Int32 // 1 once the first request is held
 	answered atomic.Int32
 	mu       sync.Mutex
 	conns    []net.Conn
@@ -596,7 +598,8 @@ func startHoldingServer(t *testing.T) *holdingServer {
 	if err != nil {
 		t.Fatalf("loopback listener: %v", err)
 	}
-	s := &holdingServer{url: "http://" + listener.Addr().String() + "/", listener: listener, released: make(chan struct{})}
+	s := &holdingServer{url: "http://" + listener.Addr().String() + "/", listener: listener,
+		released: make(chan struct{}), closed: make(chan struct{})}
 	t.Cleanup(s.close)
 	go func() {
 		for {
@@ -618,10 +621,12 @@ func (s *holdingServer) serve(conn net.Conn) {
 	if err != nil {
 		return
 	}
+	if s.held.CompareAndSwap(0, 1) {
+		return
+	}
 	select {
 	case <-s.released:
-	default:
-		s.held.Add(1)
+	case <-s.closed:
 		return
 	}
 	_, _ = io.Copy(io.Discard, request.Body)
@@ -634,6 +639,7 @@ func (s *holdingServer) serve(conn net.Conn) {
 func (s *holdingServer) release() { s.once.Do(func() { close(s.released) }) }
 
 func (s *holdingServer) close() {
+	close(s.closed)
 	_ = s.listener.Close()
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -667,8 +673,9 @@ func TestLiveRenderHangRebuild(t *testing.T) {
 	l := startLiveWebview(t, liveProbePage)
 	w, r := l.w, &l.w.renderRecovery
 	server := startHoldingServer(t)
-	// Requests read before the rebuild starts are the re-navigation's and are
-	// never answered; the rebuilt controller's boot navigation is answered.
+	// The first request is the re-navigation's and is never answered; the
+	// rebuilt controller's boot navigation waits for the release and is
+	// answered, even if it arrives before the asynchronous log hook fires.
 	l.logs.onMessage(logRebuilding, server.release)
 	// Without assets the resource filter is "*", and processRequest then only
 	// adds request headers and returns, so this request goes to the network
@@ -1585,7 +1592,8 @@ func TestLiveBrowserStallBeforeFirstNavigation(t *testing.T) {
 	server := startHoldingServer(t)
 	l := startLiveWebviewWith(t, liveOptions{firstURL: server.url, noBoot: true})
 	w, r := l.w, &l.w.renderRecovery
-	// The first navigation is held; the rebuilt controller's is answered.
+	// The first navigation is held; the rebuilt controller's waits for the
+	// release and is answered.
 	l.logs.onMessage(logRebuilding, server.release)
 	if !l.main.pumpUntil(30*time.Second, func() bool { return server.held.Load() > 0 }) {
 		t.Fatal("the first navigation never reached the loopback server")
