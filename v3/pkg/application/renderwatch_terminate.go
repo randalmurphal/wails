@@ -38,8 +38,9 @@ type renderBrowserProcess interface {
 	pid() uint32
 	// terminate requests termination; the error is the OS error.
 	terminate() error
-	// exited reports whether the process has exited, waiting up to wait.
-	exited(wait time.Duration) bool
+	// exited reports whether the process has exited, waiting up to wait,
+	// and the OS error when the wait itself failed.
+	exited(wait time.Duration) (bool, error)
 	close()
 }
 
@@ -55,11 +56,12 @@ const (
 	renderTerminationNoHandle
 	renderTerminationRefused
 	renderTerminationStillAlive
+	renderTerminationWaitFailed
 )
 
 func (o renderTerminationOutcome) String() string {
 	return [...]string{"stale", "terminated", "cap reached", "no browser process handle",
-		"termination refused", "still running after termination"}[o]
+		"termination refused", "still running after termination", "exit wait failed"}[o]
 }
 
 // renderTerminationResult is what the deadline goroutine hands the main thread.
@@ -68,82 +70,99 @@ type renderTerminationResult struct {
 	generation uint64
 	episode    uint64
 	pid        uint32
-	err        error // the OS error for a refused termination
+	err        error // the OS error for a refused termination or a failed wait
 }
 
 // renderBrowserTermination is the termination state shared by the main thread
-// and the deadline goroutine.
+// and the deadline goroutine: the current controller's attempt, plus the
+// window's recent terminations for the cap.
 type renderBrowserTermination struct {
 	mu sync.Mutex
-
-	// generation identifies the current controller; it advances whenever the
-	// controller is replaced or the window goes away.
-	generation uint64
-	held       renderBrowserProcess // the current generation's browser, or nil
-
-	// armedEpisode is the episode whose deadline may terminate; 0 when none.
-	armedEpisode uint64
-
-	// requested is the generation whose browser the watchdog terminated,
-	// exited the generation whose browser is confirmed dead, and claimed the
-	// generation whose rebuild has been claimed; each is valid only when its
-	// flag is set.
-	requested, exited, claimed          uint64
-	hasRequested, hasExited, hasClaimed bool
-
-	// terminations are the times of recent terminations, for the cap.
+	// attempt is the current controller generation's state. Replacing the
+	// controller replaces it whole, so nothing of one controller (its
+	// handle, its armed deadline, its failure stand-down) reaches the next.
+	attempt *renderTerminationAttempt
+	// terminations are the times of recent terminations, and capUntil ends
+	// the stand-down the cap imposed. Both belong to the window and survive
+	// replacement.
 	terminations []time.Time
-	// standDownUntil keeps the watchdog stood down after a deadline that
-	// could not terminate, and standDownReason says why.
-	standDownUntil  time.Time
-	standDownReason string
+	capUntil     time.Time
+}
+
+// renderTerminationPhase is how far the watchdog got with one controller's
+// browser.
+type renderTerminationPhase int
+
+const (
+	renderTerminationIdle      renderTerminationPhase = iota
+	renderTerminationRequested                        // TerminateProcess was called
+	renderTerminationExited                           // the exit is confirmed
+	renderTerminationClaimed                          // the one rebuild is claimed
+)
+
+// renderTerminationAttempt is one controller generation's termination state.
+// The deadline goroutine keeps the attempt it acted on, so its result lands
+// there even after the controller was replaced.
+type renderTerminationAttempt struct {
+	generation   uint64
+	held         renderBrowserProcess
+	armedEpisode uint64 // the episode whose deadline may terminate; 0 when none
+	phase        renderTerminationPhase
+	failedUntil  time.Time // stand-down after a deadline that could not terminate
+	failedReason string
+}
+
+// currentLocked returns the current attempt; mu must be held.
+func (s *renderBrowserTermination) currentLocked() *renderTerminationAttempt {
+	if s.attempt == nil {
+		s.attempt = &renderTerminationAttempt{}
+	}
+	return s.attempt
 }
 
 // current returns the current controller generation.
 func (s *renderBrowserTermination) current() uint64 {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.generation
+	return s.currentLocked().generation
 }
 
 // holds reports whether a handle is held for the current generation.
 func (s *renderBrowserTermination) holds() bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.held != nil
+	return s.heldPID() != 0
 }
 
 // heldPID is the pid of the held browser process, or 0.
 func (s *renderBrowserTermination) heldPID() uint32 {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.held == nil {
-		return 0
+	if held := s.currentLocked().held; held != nil {
+		return held.pid()
 	}
-	return s.held.pid()
+	return 0
 }
 
 // hold keeps p as the current generation's browser process.
 func (s *renderBrowserTermination) hold(p renderBrowserProcess) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.held != nil {
-		s.held.close()
+	a := s.currentLocked()
+	if a.held != nil {
+		a.held.close()
 	}
-	s.held = p
+	a.held = p
 }
 
-// replaced starts a new generation: the held handle and any armed deadline
-// belonged to the controller that is going away.
+// replaced starts a new generation with a fresh attempt.
 func (s *renderBrowserTermination) replaced() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.generation++
-	s.armedEpisode = 0
-	if s.held != nil {
-		s.held.close()
-		s.held = nil
+	old := s.currentLocked()
+	if old.held != nil {
+		old.held.close()
+		old.held = nil
 	}
+	s.attempt = &renderTerminationAttempt{generation: old.generation + 1}
 }
 
 // arm lets episode's deadline terminate the current generation's browser,
@@ -151,8 +170,17 @@ func (s *renderBrowserTermination) replaced() {
 func (s *renderBrowserTermination) arm(episode uint64) uint64 {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.armedEpisode = episode
-	return s.generation
+	a := s.currentLocked()
+	a.armedEpisode = episode
+	return a.generation
+}
+
+// armed reports whether episode's deadline is still pending on the current
+// controller: not expired, not disarmed, not replaced.
+func (s *renderBrowserTermination) armed(episode uint64) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return episode != 0 && s.currentLocked().armedEpisode == episode
 }
 
 // disarm cancels episode's pending termination; proof of life and the end
@@ -161,8 +189,8 @@ func (s *renderBrowserTermination) arm(episode uint64) uint64 {
 func (s *renderBrowserTermination) disarm(episode uint64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.armedEpisode == episode {
-		s.armedEpisode = 0
+	if a := s.currentLocked(); a.armedEpisode == episode {
+		a.armedEpisode = 0
 	}
 }
 
@@ -172,11 +200,12 @@ func (s *renderBrowserTermination) disarm(episode uint64) {
 func (s *renderBrowserTermination) expire(generation, episode uint64, now time.Time) renderTerminationResult {
 	result := renderTerminationResult{generation: generation, episode: episode}
 	s.mu.Lock()
-	if s.armedEpisode != episode || episode == 0 || s.generation != generation {
+	a := s.currentLocked()
+	if episode == 0 || a.generation != generation || a.armedEpisode != episode {
 		s.mu.Unlock()
 		return result
 	}
-	s.armedEpisode = 0
+	a.armedEpisode = 0
 	recent := s.terminations[:0]
 	for _, at := range s.terminations {
 		if now.Sub(at) < renderTerminationCapWindow {
@@ -184,66 +213,63 @@ func (s *renderBrowserTermination) expire(generation, episode uint64, now time.T
 		}
 	}
 	s.terminations = recent
-	if s.held != nil {
-		// Every outcome names the browser, including the ones that leave it
-		// running.
-		result.pid = s.held.pid()
+	// The handle moves to this goroutine, so a controller replaced meanwhile
+	// cannot close it underneath the wait.
+	p, requested := a.held, false
+	if p != nil {
+		// Every outcome names the browser, including those that leave it running.
+		result.pid = p.pid()
 	}
 	switch {
 	case len(recent) >= renderTerminationCap:
 		result.outcome = renderTerminationCapped
-		s.standDown(recent[0].Add(renderTerminationCapWindow), "browser termination cap reached")
-		s.mu.Unlock()
-		return result
-	case s.held == nil:
+		s.capUntil = recent[0].Add(renderTerminationCapWindow)
+	case p == nil:
 		result.outcome = renderTerminationNoHandle
-		s.standDown(now.Add(renderTerminationCapWindow), "no browser process handle to terminate")
-		s.mu.Unlock()
+		a.failedUntil, a.failedReason = now.Add(renderTerminationCapWindow), "no browser process handle to terminate"
+	default:
+		a.held, a.phase, requested = nil, renderTerminationRequested, true
+		s.terminations = append(s.terminations, now)
+	}
+	s.mu.Unlock()
+	if !requested {
 		return result
 	}
-	// The handle moves to this goroutine, so a controller replaced meanwhile
-	// cannot close it underneath the wait.
-	p := s.held
-	s.held = nil
-	s.requested, s.hasRequested = generation, true
-	s.terminations = append(s.terminations, now)
-	s.mu.Unlock()
 	defer p.close()
 
-	result.pid = p.pid()
-	if err := p.terminate(); err != nil && !p.exited(0) {
-		// An exited process also refuses termination, so the error counts
-		// only while the process is still running.
-		result.outcome, result.err = renderTerminationRefused, err
-	} else if p.exited(renderTerminationExitBound) {
-		result.outcome = renderTerminationDead
-	} else {
-		result.outcome = renderTerminationStillAlive
-	}
+	result.outcome, result.err = terminateRenderBrowser(p)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if result.outcome != renderTerminationDead && s.hasExited && s.exited == generation {
+	if result.outcome != renderTerminationDead && a.phase >= renderTerminationExited {
 		// WebView2 reported the browser exited while this goroutine waited:
 		// a terminated process can take longer than the wait to signal.
 		result.outcome, result.err = renderTerminationDead, nil
 	}
-	switch {
-	case result.outcome == renderTerminationDead:
-		s.exitedLocked(generation)
-	case s.generation == generation:
-		// Only while this browser's controller is still the window's: a
-		// replacement runs on a different browser, which this one's
-		// failure says nothing about.
-		s.standDown(now.Add(renderTerminationCapWindow), "browser process could not be terminated")
+	if result.outcome == renderTerminationDead {
+		a.exitedLocked()
+	} else {
+		// This attempt's own stand-down: it ends with its controller.
+		a.failedUntil, a.failedReason = now.Add(renderTerminationCapWindow), "browser process could not be terminated"
 	}
 	return result
 }
 
-// standDown must be called with mu held.
-func (s *renderBrowserTermination) standDown(until time.Time, reason string) {
-	if until.After(s.standDownUntil) {
-		s.standDownUntil, s.standDownReason = until, reason
+// terminateRenderBrowser terminates p and waits for it to exit.
+func terminateRenderBrowser(p renderBrowserProcess) (renderTerminationOutcome, error) {
+	if err := p.terminate(); err != nil {
+		// An exited process also refuses termination, so the error counts
+		// only while the process is still running.
+		if exited, _ := p.exited(0); !exited {
+			return renderTerminationRefused, err
+		}
 	}
+	switch exited, err := p.exited(renderTerminationExitBound); {
+	case err != nil:
+		return renderTerminationWaitFailed, err
+	case exited:
+		return renderTerminationDead, nil
+	}
+	return renderTerminationStillAlive, nil
 }
 
 // standDownReasonAt is why the watchdog must stay stood down after a deadline
@@ -251,8 +277,11 @@ func (s *renderBrowserTermination) standDown(until time.Time, reason string) {
 func (s *renderBrowserTermination) standDownReasonAt(now time.Time) string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if now.Before(s.standDownUntil) {
-		return s.standDownReason
+	if now.Before(s.capUntil) {
+		return "browser termination cap reached"
+	}
+	if a := s.currentLocked(); now.Before(a.failedUntil) {
+		return a.failedReason
 	}
 	return ""
 }
@@ -261,12 +290,8 @@ func (s *renderBrowserTermination) standDownReasonAt(now time.Time) string {
 func (s *renderBrowserTermination) requestedFor(generation uint64) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.requestedLocked(generation)
-}
-
-// requestedLocked is requestedFor with mu held.
-func (s *renderBrowserTermination) requestedLocked(generation uint64) bool {
-	return s.hasRequested && s.requested == generation
+	a := s.currentLocked()
+	return a.generation == generation && a.phase >= renderTerminationRequested
 }
 
 // browserExited records WebView2's report that generation's browser process
@@ -274,12 +299,15 @@ func (s *renderBrowserTermination) requestedLocked(generation uint64) bool {
 func (s *renderBrowserTermination) browserExited(generation uint64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.exitedLocked(generation)
+	if a := s.currentLocked(); a.generation == generation {
+		a.exitedLocked()
+	}
 }
 
-func (s *renderBrowserTermination) exitedLocked(generation uint64) {
-	if s.requestedLocked(generation) {
-		s.exited, s.hasExited = generation, true
+// exitedLocked confirms a requested termination; mu must be held.
+func (a *renderTerminationAttempt) exitedLocked() {
+	if a.phase == renderTerminationRequested {
+		a.phase = renderTerminationExited
 	}
 }
 
@@ -290,9 +318,10 @@ func (s *renderBrowserTermination) exitedLocked(generation uint64) {
 func (s *renderBrowserTermination) claim(generation uint64) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.generation != generation || !s.hasExited || s.exited != generation || (s.hasClaimed && s.claimed == generation) {
+	a := s.currentLocked()
+	if a.generation != generation || a.phase != renderTerminationExited {
 		return false
 	}
-	s.claimed, s.hasClaimed = generation, true
+	a.phase = renderTerminationClaimed
 	return true
 }

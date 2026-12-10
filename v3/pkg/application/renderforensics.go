@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -306,7 +307,7 @@ func renderPIDList(processes []renderForensicsProcess) string {
 func renderDumpFileName(prefix string, now time.Time, kind string, pid uint32) string {
 	return fmt.Sprintf("%s%s-%s-pid%d%s",
 		prefix,
-		now.UTC().Format("20060102T150405.000Z"),
+		now.UTC().Format(renderDumpStampLayout),
 		kind,
 		pid,
 		renderForensicsDumpSuffix)
@@ -368,22 +369,60 @@ func (l *renderForensicsPIDLimiter) claim(pid uint32, now time.Time) bool {
 	return true
 }
 
-// isRenderDumpFile reports whether name is one of ours, in the series named
-// by prefix. Retention is only ever allowed to delete files this returns true
-// for — the directory is operator-visible and may well hold other things.
-func isRenderDumpFile(name, prefix string) bool {
-	return len(name) > len(prefix)+len(renderForensicsDumpSuffix) &&
-		strings.HasPrefix(name, prefix) &&
-		strings.HasSuffix(name, renderForensicsDumpSuffix)
+// renderDumpStampLayout is the UTC capture stamp in every dump name.
+const renderDumpStampLayout = "20060102T150405.000Z"
+
+// parseRenderDumpName parses a dump file name this package wrote in the
+// series named by prefix, and returns its capture stamp. The name is
+// <prefix><stamp>-<kind>-pid<pid>[-<n>].dmp with kind browser, renderer or
+// gpu, or in the hang series the older <prefix><stamp>-pid<pid>.dmp. Anything
+// else in the directory is not ours: retention never sees it.
+func parseRenderDumpName(name, prefix string) (string, bool) {
+	rest, hasPrefix := strings.CutPrefix(name, prefix)
+	rest, hasSuffix := strings.CutSuffix(rest, renderForensicsDumpSuffix)
+	stamp, rest, _ := strings.Cut(rest, "-")
+	if !hasPrefix || !hasSuffix {
+		return "", false
+	}
+	if at, err := time.Parse(renderDumpStampLayout, stamp); err != nil || at.Format(renderDumpStampLayout) != stamp {
+		return "", false
+	}
+	parts := strings.Split(rest, "-")
+	if len(parts) == 1 && prefix == renderForensicsDumpPrefix {
+		return stamp, isRenderPIDPart(parts[0]) // the older name
+	}
+	switch {
+	case len(parts) < 2 || len(parts) > 3 || !isRenderPIDPart(parts[1]):
+		return "", false
+	case parts[0] != "browser" && parts[0] != "renderer" && parts[0] != "gpu":
+		return "", false
+	case len(parts) == 3 && !isRenderDigits(parts[2]):
+		return "", false
+	}
+	return stamp, true
 }
 
-// renderDumpCaptureKey names the capture a dump file belongs to: the UTC
-// stamp right after the prefix. Every dump one capture writes shares that
-// stamp, and older names (renderer-hang-<stamp>-pid<pid>.dmp) carry it in the
-// same place.
+func isRenderPIDPart(part string) bool {
+	digits, ok := strings.CutPrefix(part, "pid")
+	return ok && isRenderDigits(digits)
+}
+
+func isRenderDigits(s string) bool {
+	return s != "" && strings.Trim(s, "0123456789") == ""
+}
+
+// isRenderDumpFile reports whether name is a dump this package wrote in the
+// series named by prefix. Retention only ever deletes such files.
+func isRenderDumpFile(name, prefix string) bool {
+	_, ok := parseRenderDumpName(name, prefix)
+	return ok
+}
+
+// renderDumpCaptureKey names the capture a dump file belongs to: its stamp,
+// which every dump of one capture shares.
 func renderDumpCaptureKey(name, prefix string) string {
-	key, _, _ := strings.Cut(strings.TrimPrefix(name, prefix), "-")
-	return key
+	stamp, _ := parseRenderDumpName(name, prefix)
+	return stamp
 }
 
 // renderDumpsToEvict names the dumps to delete so that the keep newest
@@ -391,6 +430,13 @@ func renderDumpCaptureKey(name, prefix string) string {
 // stamp, which sorts chronologically, so file write times play no part. The
 // input is not mutated.
 func renderDumpsToEvict(names []string, prefix string, keep int) []string {
+	var ours []string
+	for _, name := range names {
+		if isRenderDumpFile(name, prefix) {
+			ours = append(ours, name)
+		}
+	}
+	names = ours
 	keys := make([]string, 0, len(names))
 	seen := make(map[string]bool)
 	for _, name := range names {
@@ -433,4 +479,30 @@ func trimRenderBreadcrumbs(content []byte, maxBytes int) ([]byte, bool) {
 		cut = len(content)
 	}
 	return content[cut:], true
+}
+
+// renderStallJob is one early dump request. The UI thread ends it when its
+// stall ends; the worker checks just before it dumps, so a dump never pauses a
+// browser that already recovered.
+type renderStallJob struct {
+	ended atomic.Bool
+	wrote bool // set by the worker before done closes
+	done  chan struct{}
+}
+
+func newRenderStallJob() *renderStallJob {
+	return &renderStallJob{done: make(chan struct{})}
+}
+
+// skipReason is why the worker must not dump now, or "". writerFree reports
+// whether the worker got the dump writer without waiting: queueing behind
+// another dump would land the pause nearer the hang deadline.
+func (j *renderStallJob) skipReason(writerFree bool) string {
+	switch {
+	case j.ended.Load():
+		return "the stall ended before the dump"
+	case !writerFree:
+		return "the dump writer is busy"
+	}
+	return ""
 }

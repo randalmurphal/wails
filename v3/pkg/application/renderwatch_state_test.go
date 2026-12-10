@@ -914,6 +914,7 @@ func TestRecoveryNavigationCorrelationRejectsFailedUnrelatedAndSuperseded(t *tes
 	if !opened || ep == 0 {
 		t.Fatal("failed to open episode")
 	}
+	h.r.termination.arm(ep)
 	h.r.expectRecoveryNavigation()
 
 	// An earlier navigation completing before recovery's NavigationStarting
@@ -967,6 +968,7 @@ func TestRecoveryNavigationCorrelationRejectsFailedUnrelatedAndSuperseded(t *tes
 func TestRecoveryProbeConfirmsSlowLoadingLiveDocument(t *testing.T) {
 	h := newRenderWatchHarness(t)
 	ep, _ := h.r.beginEpisode(time.Now())
+	h.r.termination.arm(ep)
 	h.r.expectRecoveryNavigation()
 
 	// Before NavigationStarting fires, a probe cannot confirm recovery.
@@ -1150,5 +1152,22 @@ func TestEpisodeNavigatedSurvivesTheEpisodeClosing(t *testing.T) {
 	}
 	if h.r.episodeNavigated(first) {
 		t.Fatal("only the last closed episode is remembered, but an older one still reported")
+	}
+}
+
+// D3: a probe that reaches the UI thread after the episode's deadline ran must
+// not run script against the stalled controller.
+func TestRecoveryProbeNotDispatchedAfterTheDeadlineRan(t *testing.T) {
+	h := newRenderWatchHarness(t)
+	ep, _ := h.r.beginEpisode(h.now)
+	generation := h.r.termination.arm(ep)
+	h.r.expectRecoveryNavigation()
+	h.r.navigationStarted(7)
+	if !h.r.acceptRecoveryProbe(ep) {
+		t.Fatal("probe not eligible while the deadline is pending")
+	}
+	h.r.termination.expire(generation, ep, h.now)
+	if h.r.acceptRecoveryProbe(ep) {
+		t.Fatal("probe still eligible after the deadline ran")
 	}
 }

@@ -489,3 +489,53 @@ func TestCreateUniqueRenderDumpFileNeverTruncatesOnCollision(t *testing.T) {
 		}
 	}
 }
+
+// E: retention considers only names that fully parse as product-generated.
+func TestRenderDumpNamesMustFullyParse(t *testing.T) {
+	for _, tc := range []struct {
+		name, prefix string
+		want         bool
+	}{
+		{"renderer-hang-20260818T170405.123Z-browser-pid4242.dmp", renderForensicsDumpPrefix, true},
+		{"renderer-hang-20260818T170405.123Z-gpu-pid4242-2.dmp", renderForensicsDumpPrefix, true},
+		{"renderer-hang-20260818T170405.123Z-pid4242.dmp", renderForensicsDumpPrefix, true}, // legacy
+		{"renderer-stall-20260818T170405.123Z-browser-pid4242.dmp", renderForensicsStallDumpPrefix, true},
+		{"renderer-hang-backup.dmp", renderForensicsDumpPrefix, false},
+		{"renderer-stall-backup.dmp", renderForensicsStallDumpPrefix, false},
+		{"renderer-hang-20260818T170405.123Z-shell-pid4242.dmp", renderForensicsDumpPrefix, false},
+		{"renderer-hang-20260818T170405.123Z-browser-pid.dmp", renderForensicsDumpPrefix, false},
+		{"renderer-hang-20260818T170405.123Z-browser-pid42x.dmp", renderForensicsDumpPrefix, false},
+		{"renderer-hang-20260818T170405.123Z-browser-pid4242-.dmp", renderForensicsDumpPrefix, false},
+		{"renderer-hang-2026-08-18-browser-pid4242.dmp", renderForensicsDumpPrefix, false},
+		{"renderer-stall-20260818T170405.123Z-pid4242.dmp", renderForensicsStallDumpPrefix, false}, // legacy is hang-only
+	} {
+		if got := isRenderDumpFile(tc.name, tc.prefix); got != tc.want {
+			t.Errorf("isRenderDumpFile(%q) = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+	evict := renderDumpsToEvict([]string{
+		"renderer-hang-backup.dmp",
+		"renderer-hang-20260818T120100.000Z-browser-pid1.dmp",
+	}, renderForensicsDumpPrefix, 0)
+	for _, name := range evict {
+		if name == "renderer-hang-backup.dmp" {
+			t.Errorf("retention would delete a file it did not write: %v", evict)
+		}
+	}
+}
+
+// D1, D2: the early dump is dropped once its stall ended, and skipped while
+// the dump writer is busy.
+func TestRenderStallJobSkips(t *testing.T) {
+	job := newRenderStallJob()
+	if why := job.skipReason(true); why != "" {
+		t.Fatalf("an open stall with a free writer was skipped: %q", why)
+	}
+	if why := job.skipReason(false); why != "the dump writer is busy" {
+		t.Fatalf("busy writer: skip reason %q", why)
+	}
+	job.ended.Store(true)
+	if why := job.skipReason(true); why != "the stall ended before the dump" {
+		t.Fatalf("ended stall: skip reason %q", why)
+	}
+}

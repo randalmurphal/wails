@@ -191,3 +191,14 @@ func TestRenderStallDumpRateLimit(t *testing.T) {
 		}
 	}
 }
+
+// F: a window closed during a stall still ends it, with a fixed outcome.
+func TestRenderStallEndsWhenTheWatchdogStops(t *testing.T) {
+	h := newRenderWatchHarness(t)
+	h.stallTicks()
+	h.r.stop()
+	end, ended := h.r.stall.takeEnd()
+	if !ended || end.how != renderStallEndedStopped {
+		t.Fatalf("stall end = %+v (reported %v), want %q", end, ended, renderStallEndedStopped)
+	}
+}

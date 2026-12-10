@@ -37,6 +37,7 @@ const (
 // How a stall ended, as the breadcrumb records it.
 const (
 	renderStallEndedEscalated  = "escalated to a hang"
+	renderStallEndedStopped    = "the watchdog stopped (window closed)"
 	renderStallEndedWrittenOff = "pings written off before an answer " +
 		"(stand-down, navigation, controller change, or a discarded completion)"
 )

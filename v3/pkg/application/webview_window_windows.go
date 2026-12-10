@@ -86,9 +86,9 @@ type windowsWebviewWindow struct {
 	// renderForensics tracks which recovery episode a minidump capture has
 	// already been taken for. Main-thread only. See renderforensics.go.
 	renderForensics renderForensicsState
-	// renderStallDump is closed once the early dump of the open stall is
-	// written; nil unless that stall got one. Main-thread only.
-	renderStallDump chan struct{}
+	// renderStallDump is the early dump job of the open stall; nil unless
+	// that stall was given one. Main-thread only.
+	renderStallDump *renderStallJob
 
 	// Window visibility management - robust fallback for issue #2861
 	showRequested        bool        // Track if show() was called before navigation completed
@@ -2923,6 +2923,9 @@ func (w *windowsWebviewWindow) setupChromium(recovering bool) (ready bool) {
 		}
 	}
 
+	// The browser handle is taken here, before the first navigation, so a
+	// browser that stalls before its page ever loads can still be terminated.
+	w.holdRenderBrowserProcess()
 	w.startRequestCancellation(w.navigateInitialPage)
 	return true
 }
@@ -3614,7 +3617,7 @@ func (w *windowsWebviewWindow) processFailed(sender *edge.ICoreWebView2, args *e
 	if generation := w.renderRecovery.termination.current(); kind == edge.COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED &&
 		w.renderRecovery.termination.requestedFor(generation) {
 		globalApplication.info("webview2: browser process exited after the render watchdog terminated it",
-			"window", w.parent.id, "details", processFailureDetails(args))
+			"window", w.parent.id, "details", processExitDetails(args, false))
 		w.renderRecovery.termination.browserExited(generation)
 		w.claimRenderRebuild(generation)
 		return
@@ -3709,6 +3712,12 @@ func (w *windowsWebviewWindow) processFailed(sender *edge.ICoreWebView2, args *e
 // description) for the process-failed log line. Returns "" when the
 // installed WebView2 runtime predates the interface.
 func processFailureDetails(args *edge.ICoreWebView2ProcessFailedEventArgs) string {
+	return processExitDetails(args, true)
+}
+
+// processExitDetails is processFailureDetails, with the runtime-assigned
+// process description only when withDescription is set.
+func processExitDetails(args *edge.ICoreWebView2ProcessFailedEventArgs, withDescription bool) string {
 	args2 := args.GetICoreWebView2ProcessFailedEventArgs2()
 	if args2 == nil {
 		return ""
@@ -3721,7 +3730,7 @@ func processFailureDetails(args *edge.ICoreWebView2ProcessFailedEventArgs) strin
 	if exitCode, err := args2.GetExitCode(); err == nil {
 		fmt.Fprintf(&b, " exitCode=%d", exitCode)
 	}
-	if desc, err := args2.GetProcessDescription(); err == nil && desc != "" {
+	if desc, err := args2.GetProcessDescription(); withDescription && err == nil && desc != "" {
 		fmt.Fprintf(&b, " process=%q", desc)
 	}
 	return b.String()

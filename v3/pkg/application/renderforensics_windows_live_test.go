@@ -241,6 +241,9 @@ type liveOptions struct {
 	// noWatchdog leaves the render watchdog off; the controller is shown and
 	// proven healthy by one script completion instead of a watchdog pong.
 	noWatchdog bool
+	// noBoot returns as soon as the watchdog is started, without waiting for
+	// the first navigation.
+	noBoot bool
 }
 
 func startLiveWebview(t *testing.T, firstURL string) *liveWebview {
@@ -316,6 +319,9 @@ func startLiveWebviewWith(t *testing.T, opts liveOptions) *liveWebview {
 	})
 	if !opts.noWatchdog {
 		w.startRenderWatchdog()
+	}
+	if opts.noBoot {
+		return l
 	}
 
 	r := &w.renderRecovery
@@ -1561,6 +1567,65 @@ func TestLiveBrowserShortStall(t *testing.T) {
 		if latency < 10000 {
 			t.Errorf("the slowest pong of the stalled minute took %d ms, want at least 10000", latency)
 		}
+	}
+}
+
+// TestLiveBrowserStallBeforeFirstNavigation stalls the browser while its first
+// navigation is still loading. The handle taken at controller setup lets the
+// deadline terminate it once the boot stand-down runs out, and the page then
+// comes up on a new browser process.
+func TestLiveBrowserStallBeforeFirstNavigation(t *testing.T) {
+	server := startHoldingServer(t)
+	l := startLiveWebviewWith(t, liveOptions{firstURL: server.url, noBoot: true})
+	w, r := l.w, &l.w.renderRecovery
+	// The first navigation is held; the rebuilt controller's is answered.
+	l.logs.onMessage(logRebuilding, server.release)
+	if !l.main.pumpUntil(30*time.Second, func() bool { return server.held.Load() > 0 }) {
+		t.Fatal("the first navigation never reached the loopback server")
+	}
+	if r.firstNavigationDone {
+		t.Fatal("the held first navigation committed")
+	}
+	old := w.chromium
+	oldBrowser := liveBrowserPID(t, w)
+	if held := r.termination.heldPID(); held != oldBrowser {
+		t.Fatalf("before the first navigation the watchdog holds browser %d, want %d", held, oldBrowser)
+	}
+	handles, err := suspendProcessThreads(oldBrowser)
+	if err != nil {
+		t.Fatalf("cannot suspend the browser process: %v", err)
+	}
+	l.addSuspended(handles)
+	stalledAt := time.Now()
+	t.Logf("BROWSER_SUSPENDED before the first navigation completed: pid=%d threads=%d", oldBrowser, len(handles))
+
+	want := strconv.FormatUint(uint64(oldBrowser), 10)
+	var passed []liveLogLine
+	if !l.main.pumpUntil(150*time.Second, func() bool {
+		passed = l.logs.matching(func(line liveLogLine) bool {
+			return line.msg == logDeadlinePassed && line.attrs["browserPid"] == want
+		})
+		return len(passed) > 0
+	}) {
+		t.Fatalf("within 150s no deadline acted on browser %d (watchdog: active=%v episode=%d standDown=%q firstNavigationDone=%v)",
+			oldBrowser, r.active, r.episode, r.standDownReason, r.firstNavigationDone)
+	}
+	t.Logf("DEADLINE %v, %s after the stall", passed[0].attrs, passed[0].at.Sub(stalledAt).Round(time.Second))
+	if passed[0].attrs["outcome"] != renderTerminationDead.String() {
+		t.Fatalf("the deadline did not terminate the browser: %v", passed[0].attrs)
+	}
+	if !l.main.pumpUntil(30*time.Second, func() bool { return w.chromium != old && !r.rebuildInFlight && r.firstNavigationDone }) {
+		t.Fatalf("within 30s of the termination the page did not come up (replaced=%v rebuildInFlight=%v firstNavigationDone=%v)",
+			w.chromium != old, r.rebuildInFlight, r.firstNavigationDone)
+	}
+	if server.answered.Load() == 0 {
+		t.Error("the new controller committed a navigation, but not to the held page")
+	}
+	l.proveNewController(t, old, passed[0].at.Add(10*time.Second))
+	if newBrowser := liveBrowserPID(t, w); newBrowser == oldBrowser {
+		t.Errorf("the page came up on the terminated browser's pid %d", oldBrowser)
+	} else {
+		t.Logf("BOOT_STALL_RECOVERED on browser %d (was %d)", newBrowser, oldBrowser)
 	}
 }
 

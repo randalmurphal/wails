@@ -59,10 +59,13 @@ func (w *windowsWebviewWindow) startRenderWatchdog() {
 // window. Idempotent.
 func (w *windowsWebviewWindow) stopRenderWatchdog() {
 	if !w.renderRecovery.running {
+		// Never started: still release the browser handle taken at setup.
+		w.renderRecovery.termination.replaced()
 		return
 	}
 	w.endRenderRecovery("watchdog stopped")
 	w.renderRecovery.stop()
+	w.reportRenderStall()
 	globalApplication.debug("webview2: render watchdog stopped", "window", w.parent.id)
 }
 
@@ -351,6 +354,12 @@ func (w *windowsWebviewWindow) beginRenderRecovery(origin *edge.Chromium, reason
 			"window", w.parent.id, "episode", r.episode, "signal", reason)
 		return
 	}
+	if standDown := r.termination.standDownReasonAt(time.Now()); standDown != "" {
+		// Checked before the attempt is charged; beginEpisode refuses too.
+		globalApplication.debug("webview2: render recovery refused during a termination stand-down",
+			"window", w.parent.id, "standDown", standDown, "signal", reason)
+		return
+	}
 	if !w.beginWebviewRecovery() {
 		globalApplication.error(
 			"webview2: render recovery budget exhausted (%d consecutive attempts without recovery) for window %v: %s",
@@ -383,6 +392,14 @@ func (w *windowsWebviewWindow) beginRenderRecovery(origin *edge.Chromium, reason
 	// Capture forensics while the stuck processes are still alive and
 	// dumpable; the dumps run on a goroutine.
 	w.captureRenderHang(episode, reason)
+	if !r.termination.armed(episode) {
+		// The capture's synchronous process enumeration outlasted the
+		// deadline: re-navigating now would only call into the stalled
+		// controller after its browser was terminated.
+		globalApplication.info("webview2: render recovery deadline passed during capture; not re-navigating",
+			"window", w.parent.id, "episode", episode)
+		return
+	}
 
 	url := w.lastNavigatedURL
 	if w.chromium == nil || !w.chromium.IsReady() || url == "" {

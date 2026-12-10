@@ -15,6 +15,7 @@ type fakeBrowser struct {
 	terminated   int
 	closed       int
 	duringWait   func() // runs while the deadline waits for the exit
+	waitErr      error  // what a failed wait reports
 }
 
 func (f *fakeBrowser) pid() uint32 { return f.id }
@@ -27,11 +28,14 @@ func (f *fakeBrowser) terminate() error {
 	return f.terminateErr
 }
 
-func (f *fakeBrowser) exited(wait time.Duration) bool {
+func (f *fakeBrowser) exited(wait time.Duration) (bool, error) {
 	if wait > 0 && f.duringWait != nil {
 		f.duringWait()
 	}
-	return f.dead
+	if wait > 0 && f.waitErr != nil {
+		return false, f.waitErr
+	}
+	return f.dead, nil
 }
 func (f *fakeBrowser) close() { f.closed++ }
 
@@ -345,5 +349,113 @@ func TestRenderTerminationStillAliveAfterTheControllerWasReplaced(t *testing.T) 
 	}
 	if s.claim(generation) {
 		t.Fatal("a browser never confirmed dead was rebuilt")
+	}
+}
+
+// A: no recovery episode may open while a termination stand-down holds,
+// whichever hang signal asks for it.
+func TestRenderRecoveryRefusedDuringTerminationStandDown(t *testing.T) {
+	h := newRenderWatchHarness(t)
+	episode, _ := h.r.beginEpisode(h.now)
+	// No handle is held, so the deadline stands the watchdog down.
+	result := h.r.termination.expire(h.r.termination.arm(episode), episode, h.now)
+	if result.outcome != renderTerminationNoHandle {
+		t.Fatalf("outcome %v, want %v", result.outcome, renderTerminationNoHandle)
+	}
+	h.r.endEpisode(h.now)
+	if again, opened := h.r.beginEpisode(h.now); opened {
+		t.Fatalf("episode %d opened during the stand-down %q", again, h.r.termination.standDownReasonAt(h.now))
+	}
+}
+
+// C: a failure stand-down belongs to the controller that produced it. Each
+// ordering of the deadline's result, the browser's exit, the rebuild claim
+// and the replacement leaves the replacement watched.
+func TestRenderTerminationFailureStandDownEndsWithItsController(t *testing.T) {
+	t.Run("timeout, exit, claim, replacement", func(t *testing.T) {
+		s := &renderBrowserTermination{}
+		s.hold(&fakeBrowser{id: 41}) // terminated, but never signals in time
+		generation := s.arm(1)
+		if result := s.expire(generation, 1, terminationBase); result.outcome != renderTerminationStillAlive {
+			t.Fatalf("outcome %v, want %v", result.outcome, renderTerminationStillAlive)
+		}
+		if s.standDownReasonAt(terminationBase) == "" {
+			t.Fatal("no stand-down while the stalled controller is current")
+		}
+		s.browserExited(generation)
+		if !s.claim(generation) {
+			t.Fatal("the late exit could not claim the rebuild")
+		}
+		s.replaced()
+		if reason := s.standDownReasonAt(terminationBase); reason != "" {
+			t.Fatalf("the replacement inherited %q", reason)
+		}
+	})
+	t.Run("no handle, replacement", func(t *testing.T) {
+		s := &renderBrowserTermination{}
+		generation := s.arm(1)
+		if result := s.expire(generation, 1, terminationBase); result.outcome != renderTerminationNoHandle {
+			t.Fatalf("outcome %v, want %v", result.outcome, renderTerminationNoHandle)
+		}
+		s.replaced()
+		if reason := s.standDownReasonAt(terminationBase); reason != "" {
+			t.Fatalf("the replacement inherited %q", reason)
+		}
+	})
+	t.Run("replacement, timeout", func(t *testing.T) {
+		s := &renderBrowserTermination{}
+		b := &fakeBrowser{id: 41}
+		s.hold(b)
+		generation := s.arm(1)
+		b.duringWait = s.replaced
+		s.expire(generation, 1, terminationBase)
+		if reason := s.standDownReasonAt(terminationBase); reason != "" {
+			t.Fatalf("the replacement inherited %q", reason)
+		}
+	})
+	t.Run("the cap survives replacement", func(t *testing.T) {
+		s := &renderBrowserTermination{}
+		for episode := uint64(1); episode <= 3; episode++ {
+			s.replaced()
+			s.hold(&fakeBrowser{id: uint32(episode), dies: true})
+			s.expire(s.arm(episode), episode, terminationBase)
+		}
+		s.replaced()
+		if reason := s.standDownReasonAt(terminationBase); reason != "browser termination cap reached" {
+			t.Fatalf("after replacement the stand-down is %q, want the cap", reason)
+		}
+	})
+}
+
+// G: a wait that failed is its own outcome and keeps the OS error.
+func TestRenderTerminationWaitFailure(t *testing.T) {
+	s := &renderBrowserTermination{}
+	waitErr := errors.New("wait failed")
+	s.hold(&fakeBrowser{id: 41, waitErr: waitErr})
+	result := s.expire(s.arm(1), 1, terminationBase)
+	if result.outcome != renderTerminationWaitFailed || !errors.Is(result.err, waitErr) {
+		t.Fatalf("outcome %v err %v, want %v with the wait's error", result.outcome, result.err, renderTerminationWaitFailed)
+	}
+	if s.standDownReasonAt(terminationBase) == "" {
+		t.Fatal("a termination that could not be confirmed did not stand the watchdog down")
+	}
+}
+
+// D3: once the deadline has run, the episode is no longer armed, so the host
+// does not navigate or probe for it.
+func TestRenderTerminationArmedUntilTheDeadlineRuns(t *testing.T) {
+	s := &renderBrowserTermination{}
+	generation := s.arm(1)
+	if !s.armed(1) {
+		t.Fatal("not armed right after arm")
+	}
+	s.expire(generation, 1, terminationBase)
+	if s.armed(1) {
+		t.Fatal("still armed after the deadline ran")
+	}
+	s.arm(2)
+	s.replaced()
+	if s.armed(2) {
+		t.Fatal("still armed after the controller was replaced")
 	}
 }

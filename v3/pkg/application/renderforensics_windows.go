@@ -271,6 +271,12 @@ func runRenderHangCapture(capture renderHangCapture) {
 func writeRenderMiniDump(dir, prefix string, now time.Time, kind string, pid uint32) (string, int64, string) {
 	renderForensicsDumpMu.Lock()
 	defer renderForensicsDumpMu.Unlock()
+	return writeRenderMiniDumpLocked(dir, prefix, now, kind, pid)
+}
+
+// writeRenderMiniDumpLocked is writeRenderMiniDump with renderForensicsDumpMu
+// held by the caller.
+func writeRenderMiniDumpLocked(dir, prefix string, now time.Time, kind string, pid uint32) (string, int64, string) {
 
 	// Find rather than Call-and-pray: LazyProc.Call panics when the DLL or
 	// the entry point is missing, and this runs on a goroutine.
@@ -422,9 +428,9 @@ func (p *windowsBrowserProcess) pid() uint32 { return p.id }
 
 func (p *windowsBrowserProcess) terminate() error { return windows.TerminateProcess(p.handle, 1) }
 
-func (p *windowsBrowserProcess) exited(wait time.Duration) bool {
+func (p *windowsBrowserProcess) exited(wait time.Duration) (bool, error) {
 	event, err := windows.WaitForSingleObject(p.handle, uint32(wait.Milliseconds()))
-	return err == nil && event == windows.WAIT_OBJECT_0
+	return err == nil && event == windows.WAIT_OBJECT_0, err
 }
 
 func (p *windowsBrowserProcess) close() { _ = windows.CloseHandle(p.handle) }
@@ -492,25 +498,33 @@ func (w *windowsWebviewWindow) captureRenderStall(since time.Time, missed uint64
 		Kind:            "browser",
 		renderHangState: w.renderHangSnapshot(),
 	}
-	done := make(chan struct{})
-	w.renderStallDump = done
+	job := newRenderStallJob()
+	w.renderStallDump = job
 	go func() {
 		defer handlePanic()
-		defer close(done)
-		runRenderStallCapture(dir, record)
+		defer close(job.done)
+		runRenderStallCapture(dir, record, job)
 	}()
 }
 
 // runRenderStallCapture writes the early dump, its breadcrumb record, and the
-// stall series' retention.
-func runRenderStallCapture(dir string, record renderForensicsRecord) {
+// stall series' retention, unless the job is to be skipped.
+func runRenderStallCapture(dir string, record renderForensicsRecord, job *renderStallJob) {
+	free := renderForensicsDumpMu.TryLock()
+	if free {
+		defer renderForensicsDumpMu.Unlock()
+	}
+	if why := job.skipReason(free); why != "" {
+		globalApplication.info("webview2: early stall minidump skipped", "pid", record.PID, "why", why)
+		return
+	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		globalApplication.error("webview2: render-hang forensics directory is unusable (error %s)", renderErrorCode(err))
 		return
 	}
 	now := time.Now().UTC()
 	record.Timestamp = now.Format(time.RFC3339Nano)
-	name, size, failure := writeRenderMiniDump(dir, renderForensicsStallDumpPrefix, now, record.Kind, record.PID)
+	name, size, failure := writeRenderMiniDumpLocked(dir, renderForensicsStallDumpPrefix, now, record.Kind, record.PID)
 	record.File = name
 	record.DurationMs = time.Since(now).Milliseconds()
 	if failure != "" {
@@ -523,6 +537,7 @@ func runRenderStallCapture(dir string, record renderForensicsRecord) {
 		globalApplication.info("webview2: early stall minidump written", "pid", record.PID, "file", name, "bytes", size)
 	}
 	appendRenderBreadcrumb(dir, record)
+	job.wrote = true
 	evictOldRenderDumps(dir, renderForensicsStallDumpPrefix)
 }
 
@@ -540,9 +555,13 @@ func (w *windowsWebviewWindow) reportRenderStall() {
 	if !ok {
 		return
 	}
-	done := w.renderStallDump
+	job := w.renderStallDump
 	w.renderStallDump = nil
-	if done == nil {
+	if job != nil {
+		// A dump that has not started yet is dropped.
+		job.ended.Store(true)
+	}
+	if job == nil {
 		globalApplication.debug("webview2: render stall ended",
 			"window", w.parent.id, "how", ended.how, "waitedMs", ended.waited.Milliseconds())
 		return
@@ -563,9 +582,11 @@ func (w *windowsWebviewWindow) reportRenderStall() {
 	go func() {
 		defer handlePanic()
 		select {
-		case <-done:
+		case <-job.done:
+			if job.wrote {
+				appendRenderBreadcrumb(dir, record)
+			}
 		case <-time.After(time.Minute):
 		}
-		appendRenderBreadcrumb(dir, record)
 	}()
 }

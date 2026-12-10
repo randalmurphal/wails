@@ -299,8 +299,10 @@ func (r *renderRecoveryState) stop() bool {
 	r.awaitingRecoveryNav = false
 	r.recoveryNavID = 0
 	r.recoveryNavFailed = false
-	// The window is going away: its browser process handle with it.
+	// The window is going away: its browser process handle with it, and any
+	// open stall ends here so its record gets an end.
 	r.termination.replaced()
+	r.stall.end(renderStallEndedStopped, time.Now())
 	// The window is being destroyed: no rebuild is in flight any more.
 	r.rebuildInFlight = false
 	return true
@@ -725,10 +727,13 @@ func (r *renderRecoveryState) acceptNavigationCompleted(isSuccess bool, navErr e
 }
 
 // acceptRecoveryProbe reports whether a mid-episode liveness probe is still
-// eligible to confirm a slow-loading live document for episode.
+// eligible to confirm a slow-loading live document for episode. Once the
+// episode's deadline has run, the probe would only run script against the
+// controller whose browser it just terminated.
 func (r *renderRecoveryState) acceptRecoveryProbe(episode uint64) bool {
 	return r.running && r.active && r.episode == episode &&
-		r.awaitingRecoveryNav && r.recoveryNavID != 0 && !r.recoveryNavFailed
+		r.awaitingRecoveryNav && r.recoveryNavID != 0 && !r.recoveryNavFailed &&
+		r.termination.armed(episode)
 }
 
 // recordRecoveryProbeResult reports whether a recovery liveness probe response
@@ -802,8 +807,12 @@ func (r *renderRecoveryState) controllerReplaced(now time.Time) {
 // false when one is already open: repeat hang signals during an episode are
 // informational, and extending the deadline for each one would let a renderer
 // that keeps reporting itself unresponsive postpone the rebuild indefinitely.
+//
+// It also refuses while a termination stand-down holds: the controller whose
+// browser the deadline could not terminate must not be re-navigated, whichever
+// hang signal asks.
 func (r *renderRecoveryState) beginEpisode(now time.Time) (uint64, bool) {
-	if r.active {
+	if r.active || r.termination.standDownReasonAt(now) != "" {
 		return r.episode, false
 	}
 	r.stall.end(renderStallEndedEscalated, now)
