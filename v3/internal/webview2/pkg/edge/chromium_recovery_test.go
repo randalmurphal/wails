@@ -54,8 +54,8 @@ func TestControllerInitializationFailures(t *testing.T) {
 			if e.initErr != first {
 				t.Fatal("first failure was overwritten")
 			}
-			if e.pumpUntilInited(0) {
-				t.Fatal("failed initialization reported ready")
+			if stop := e.pumpUntilInited(0); stop != embedStopInitError {
+				t.Fatalf("failed initialization stopped the pump with %d, want embedStopInitError", stop)
 			}
 		})
 	}
@@ -123,7 +123,7 @@ func TestEmbedPumpPreviouslySeenMessage(t *testing.T) {
 	if got, _, _ := w32.User32PeekMessageW.Call(uintptr(unsafe.Pointer(&msg)), hwnd, readyMessage, readyMessage, 0); got == 0 {
 		t.Fatal("completion message was not queued")
 	}
-	if !e.pumpUntilInited(time.Second) {
+	if e.pumpUntilInited(time.Second) != embedStopReady {
 		t.Fatal("previously seen completion was not dispatched")
 	}
 }
@@ -133,8 +133,8 @@ func TestEmbedPumpPreservesQuit(t *testing.T) {
 	defer runtime.UnlockOSThread()
 	e := NewChromium()
 	w32.User32PostQuitMessage.Call(23)
-	if e.pumpUntilInited(time.Second) {
-		t.Fatal("quit reported successful initialization")
+	if stop := e.pumpUntilInited(time.Second); stop != embedStopQuit {
+		t.Fatalf("quit stopped the pump with %d, want embedStopQuit", stop)
 	}
 	var msg w32.Msg
 	got, _, _ := w32.User32PeekMessageW.Call(uintptr(unsafe.Pointer(&msg)), 0, w32.WM_QUIT, w32.WM_QUIT, w32.PM_REMOVE)

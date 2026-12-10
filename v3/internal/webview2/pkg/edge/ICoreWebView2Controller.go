@@ -128,6 +128,18 @@ func (i *ICoreWebView2Controller) AddAcceleratorKeyPressed(eventHandler *ICoreWe
 	return nil
 }
 
+func (i *ICoreWebView2Controller) GetIsVisible() (bool, error) {
+	var visible int32
+	hr, _, _ := i.vtbl.GetIsVisible.Call(
+		uintptr(unsafe.Pointer(i)),
+		uintptr(unsafe.Pointer(&visible)),
+	)
+	if windows.Handle(hr) != windows.S_OK {
+		return false, windows.Errno(hr)
+	}
+	return visible != 0, nil
+}
+
 func (i *ICoreWebView2Controller) PutIsVisible(isVisible bool) error {
 
 	hr, _, _ := i.vtbl.PutIsVisible.Call(
