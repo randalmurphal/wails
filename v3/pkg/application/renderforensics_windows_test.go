@@ -144,7 +144,11 @@ var renderDumpNamePattern = regexp.MustCompile(`^renderer-hang-(\d{8}T\d{6}\.\d{
 // processes standing in for the browser, renderer and GPU processes.
 func TestRenderHangCaptureAgainstChildProcesses(t *testing.T) {
 	withRenderForensicsTestApp(t)
-	dir := t.TempDir()
+	// A directory name that no timestamp, pid or byte count can contain, so
+	// the path check below cannot match by chance (a bare t.TempDir() is
+	// named "001").
+	const canary = "forensics-canary-dir"
+	dir := filepath.Join(t.TempDir(), canary)
 	keepRenderBreadcrumbsOnFailure(t, dir)
 
 	captureOnce := func(episode uint64) (browser, renderer, gpu uint32) {
@@ -268,7 +272,7 @@ func TestRenderHangCaptureAgainstChildProcesses(t *testing.T) {
 	// Nothing in the breadcrumb may name a path.
 	lines, _ = readRenderBreadcrumbs(t, dir)
 	for _, line := range lines {
-		for _, forbidden := range []string{dir, filepath.Base(dir), `\\`, "/"} {
+		for _, forbidden := range []string{dir, canary, `\\`, "/"} {
 			if strings.Contains(line, forbidden) {
 				t.Errorf("breadcrumb line contains %q: %s", forbidden, line)
 			}
