@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -55,7 +56,7 @@ func TestControllerInitializationFailures(t *testing.T) {
 				t.Fatal("first failure was overwritten")
 			}
 			if stop := e.pumpUntilInited(0); stop != embedStopInitError {
-				t.Fatalf("failed initialization stopped the pump with %d, want embedStopInitError", stop)
+				t.Fatalf("failed initialization stopped the pump with %q, want %q", stop, embedStopInitError)
 			}
 		})
 	}
@@ -82,11 +83,10 @@ func TestAbandonedChromiumIgnoresLateCallbacks(t *testing.T) {
 	}
 }
 
-func TestEmbedPumpPreviouslySeenMessage(t *testing.T) {
-	runtime.LockOSThread()
-	defer runtime.UnlockOSThread()
-	e := NewChromium()
-	const readyMessage = 0x8001 // WM_APP + 1
+// newPumpTestWindow creates a window on the current (locked) thread whose
+// procedure runs onMessage for message, and returns a function that posts it.
+func newPumpTestWindow(t *testing.T, message uint32, onMessage func()) (hwnd uintptr, post func()) {
+	t.Helper()
 	className, _ := windows.UTF16PtrFromString(t.Name())
 	var instance windows.Handle
 	if err := windows.GetModuleHandleEx(0, nil, &instance); err != nil {
@@ -96,35 +96,85 @@ func TestEmbedPumpPreviouslySeenMessage(t *testing.T) {
 		CbSize:        uint32(unsafe.Sizeof(w32.WndClassExW{})),
 		HInstance:     instance,
 		LpszClassName: className,
-		LpfnWndProc: windows.NewCallback(func(hwnd uintptr, message uint32, wparam, lparam uintptr) uintptr {
-			if message == readyMessage {
-				atomic.StoreUintptr(&e.inited, 1)
+		LpfnWndProc: windows.NewCallback(func(hwnd uintptr, msg uint32, wparam, lparam uintptr) uintptr {
+			if msg == message {
+				onMessage()
 				return 0
 			}
-			return w32.DefWindowProc(hwnd, uintptr(message), wparam, lparam)
+			return w32.DefWindowProc(hwnd, uintptr(msg), wparam, lparam)
 		}),
 	}
 	if result, _, err := w32.User32RegisterClassExW.Call(uintptr(unsafe.Pointer(&wc))); result == 0 {
 		t.Fatal(err)
 	}
 	user32 := windows.NewLazySystemDLL("user32.dll")
-	defer user32.NewProc("UnregisterClassW").Call(uintptr(unsafe.Pointer(className)), uintptr(instance))
+	t.Cleanup(func() { user32.NewProc("UnregisterClassW").Call(uintptr(unsafe.Pointer(className)), uintptr(instance)) })
 	hwnd, _, err := w32.User32CreateWindowExW.Call(0, uintptr(unsafe.Pointer(className)), 0, 0, 0, 0, 0, 0, 0, 0, uintptr(instance), 0)
 	if hwnd == 0 {
 		t.Fatal(err)
 	}
-	defer w32.DestroyWindow(hwnd)
-	if result, _, err := user32.NewProc("PostMessageW").Call(hwnd, readyMessage, 0, 0); result == 0 {
-		t.Fatal(err)
+	t.Cleanup(func() { w32.DestroyWindow(hwnd) })
+	return hwnd, func() {
+		if result, _, err := user32.NewProc("PostMessageW").Call(hwnd, uintptr(message), 0, 0); result == 0 {
+			t.Fatal(err)
+		}
 	}
+}
+
+func TestEmbedPumpPreviouslySeenMessage(t *testing.T) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	e := NewChromium()
+	const readyMessage = 0x8001 // WM_APP + 1
+	hwnd, post := newPumpTestWindow(t, readyMessage, func() { atomic.StoreUintptr(&e.inited, 1) })
+	post()
 	var msg w32.Msg
 	// PM_NOREMOVE marks the message as seen without consuming it. The old wait
 	// ignores this input and times out instead of dispatching the completion.
 	if got, _, _ := w32.User32PeekMessageW.Call(uintptr(unsafe.Pointer(&msg)), hwnd, readyMessage, readyMessage, 0); got == 0 {
 		t.Fatal("completion message was not queued")
 	}
-	if e.pumpUntilInited(time.Second) != embedStopReady {
+	if e.pumpUntilInited(time.Second) != embedReady {
 		t.Fatal("previously seen completion was not dispatched")
+	}
+}
+
+// A callback records an init error and WM_QUIT arrives in the same drain: the
+// pump stops for WM_QUIT, and the error still carries the init error as its
+// cause.
+func TestEmbedPumpQuitAfterInitErrorKeepsCause(t *testing.T) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	e := NewChromium()
+	cause := errors.New("controller creation failed")
+	const failMessage = 0x8002 // WM_APP + 2
+	_, post := newPumpTestWindow(t, failMessage, func() { e.initializationFailed(cause) })
+	post()
+	w32.User32PostQuitMessage.Call(0)
+	stop := e.pumpUntilInited(time.Second)
+	var msg w32.Msg
+	w32.User32PeekMessageW.Call(uintptr(unsafe.Pointer(&msg)), 0, w32.WM_QUIT, w32.WM_QUIT, w32.PM_REMOVE)
+	if stop != embedStopQuit {
+		t.Fatalf("pump stopped with %q, want %q", stop, embedStopQuit)
+	}
+	err := embedStopError(stop, embedPhaseControllerInit, time.Second, e.initErr)
+	if !errors.Is(err, cause) {
+		t.Fatalf("error %q lost the init error", err)
+	}
+	for _, want := range []string{embedStopQuit, embedPhaseControllerInit, "after 1s"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("error %q does not contain %q", err, want)
+		}
+	}
+}
+
+// Closing the window during setup marks the instance shutting down. That must
+// be reported as such, not as a timeout.
+func TestEmbedPumpReportsShutdown(t *testing.T) {
+	e := NewChromium()
+	e.ShuttingDown()
+	if stop := e.pumpUntilInited(time.Second); stop != embedStopShuttingDown {
+		t.Fatalf("pump stopped with %q, want %q", stop, embedStopShuttingDown)
 	}
 }
 
@@ -134,7 +184,7 @@ func TestEmbedPumpPreservesQuit(t *testing.T) {
 	e := NewChromium()
 	w32.User32PostQuitMessage.Call(23)
 	if stop := e.pumpUntilInited(time.Second); stop != embedStopQuit {
-		t.Fatalf("quit stopped the pump with %d, want embedStopQuit", stop)
+		t.Fatalf("quit stopped the pump with %q, want %q", stop, embedStopQuit)
 	}
 	var msg w32.Msg
 	got, _, _ := w32.User32PeekMessageW.Call(uintptr(unsafe.Pointer(&msg)), 0, w32.WM_QUIT, w32.WM_QUIT, w32.PM_REMOVE)

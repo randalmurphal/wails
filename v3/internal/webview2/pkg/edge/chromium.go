@@ -116,7 +116,7 @@ type Chromium struct {
 
 	// initPhase is how far controller creation has got, for the error
 	// EmbedWithError returns when it stops early. UI thread only.
-	initPhase embedPhase
+	initPhase string
 
 	// Resize debouncing
 	lastBounds  *w32.Rect
@@ -289,8 +289,8 @@ func (e *Chromium) EmbedWithError(hwnd uintptr) (err error) {
 		return fmt.Errorf("error calling Webview2Loader: %w", err)
 	}
 
-	if stop := e.pumpUntilInited(embedTimeout); stop != embedStopReady {
-		return embedStopError(stop, e.initPhase, time.Since(started), embedTimeout, e.initErr)
+	if stop := e.pumpUntilInited(embedTimeout); stop != embedReady {
+		return embedStopError(stop, e.initPhase, time.Since(started), e.initErr)
 	}
 	e.Init("window.external={invoke:s=>window.chrome.webview.postMessage(s)}")
 	return nil
@@ -305,6 +305,32 @@ func (e *Chromium) initializationFailed(err error) uintptr {
 	return 0
 }
 
+// Why pumpUntilInited stopped, and how far controller creation had got.
+const (
+	embedReady            = ""
+	embedStopTimeout      = "timed out"
+	embedStopShuttingDown = "the instance is shutting down"
+	embedStopQuit         = "WM_QUIT received"
+	embedStopInitError    = "initialization failed"
+
+	embedPhaseEnvironmentPending = "environment pending"
+	embedPhaseEnvironmentDone    = "environment done"
+	embedPhaseControllerInit     = "controller initialization"
+)
+
+// embedStopError reports why EmbedWithError's pump stopped without a ready
+// controller, the phase it had reached and the elapsed time. An init error is
+// always the wrapped cause, whatever stopped the pump: WM_QUIT can arrive
+// after a callback has already recorded one.
+func embedStopError(stop, phase string, elapsed time.Duration, initErr error) error {
+	msg := fmt.Sprintf("WebView2 controller initialization stopped: %s (phase %s, after %s)",
+		stop, phase, elapsed.Round(time.Millisecond))
+	if initErr != nil {
+		return fmt.Errorf("%s: %w", msg, initErr)
+	}
+	return errors.New(msg)
+}
+
 // embedTimeout bounds how long Embed waits for CreateCoreWebView2Controller to
 // complete. Controller creation is normally well under a second; this is a
 // backstop for the case where the callback never arrives, not a budget.
@@ -312,8 +338,8 @@ const embedTimeout = 60 * time.Second
 
 // pumpUntilInited runs a message loop until the controller is ready, the queue
 // receives WM_QUIT, or timeout elapses. It reports why it stopped;
-// embedStopReady means the controller became ready.
-func (e *Chromium) pumpUntilInited(timeout time.Duration) embedStop {
+// embedReady means the controller became ready.
+func (e *Chromium) pumpUntilInited(timeout time.Duration) string {
 	var msg w32.Msg
 	deadline := time.Now().Add(timeout)
 
@@ -325,7 +351,7 @@ func (e *Chromium) pumpUntilInited(timeout time.Duration) embedStop {
 			return embedStopShuttingDown
 		}
 		if atomic.LoadUintptr(&e.inited) != 0 {
-			return embedStopReady
+			return embedReady
 		}
 
 		remaining := time.Until(deadline)
@@ -522,7 +548,7 @@ func (e *Chromium) EnvironmentCompleted(res uintptr, env *ICoreWebView2Environme
 	if err != nil {
 		return e.initializationFailed(err)
 	}
-	e.initPhase = embedPhaseControllerPending
+	e.initPhase = embedPhaseControllerInit
 	return 0
 }
 
@@ -1076,14 +1102,6 @@ func (e *Chromium) Resume() error {
 	}
 	defer wv3.Release()
 	return wv3.Resume()
-}
-
-// ControllerIsVisible reads ICoreWebView2Controller::get_IsVisible.
-func (e *Chromium) ControllerIsVisible() (bool, error) {
-	if !e.IsReady() || e.controller == nil {
-		return false, ErrNotReady
-	}
-	return e.controller.GetIsVisible()
 }
 
 // IsSuspended reports whether the WebView is currently suspended.
