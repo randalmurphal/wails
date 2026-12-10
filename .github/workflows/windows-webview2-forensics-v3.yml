@@ -1,0 +1,87 @@
+name: Windows WebView2 forensics v3
+
+# Runs the render-hang capture against real processes and a real WebView2.
+# The window these tests create is never shown. Only pull requests that touch
+# the Windows application layer or the WebView2 bindings start it.
+on:
+  pull_request:
+    paths:
+      - 'v3/pkg/application/**'
+      - 'v3/internal/webview2/**'
+      - '.github/workflows/windows-webview2-forensics-v3.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-webview2-forensics-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  forensics:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: v3
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.10'
+          cache-dependency-path: v3/go.sum
+      - name: Ensure a WebView2 Runtime is installed
+        # The Evergreen Runtime registers its version under this client id
+        # (per-machine on 64-bit Windows, or per-user). If neither is present,
+        # install it with the Evergreen bootstrapper.
+        run: |
+          $client = '{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}'
+          $keys = @(
+            "HKLM:\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\$client",
+            "HKCU:\Software\Microsoft\EdgeUpdate\Clients\$client"
+          )
+          function Get-WebView2Version {
+            foreach ($key in $keys) {
+              $version = (Get-ItemProperty -Path $key -Name pv -ErrorAction SilentlyContinue).pv
+              if ($version -and $version -ne '0.0.0.0') { return $version }
+            }
+          }
+          $version = Get-WebView2Version
+          if (-not $version) {
+            $installer = Join-Path $env:RUNNER_TEMP 'MicrosoftEdgeWebview2Setup.exe'
+            Invoke-WebRequest -Uri 'https://go.microsoft.com/fwlink/p/?LinkId=2124703' -OutFile $installer
+            $process = Start-Process -FilePath $installer -ArgumentList '/silent', '/install' -Wait -PassThru
+            if ($process.ExitCode -ne 0) { throw "WebView2 bootstrapper exited with $($process.ExitCode)" }
+            $version = Get-WebView2Version
+            if (-not $version) { throw 'WebView2 Runtime is still not registered after installing it' }
+            "Installed WebView2 Runtime $version"
+          } else {
+            "WebView2 Runtime $version is already installed"
+          }
+      - name: Capture against windowless child processes, and embed stop reporting
+        env:
+          WAILS_RENDER_FORENSICS_ARTIFACTS: ${{ runner.temp }}\render-forensics
+        run: |
+          go test -count=1 -v -timeout 5m -run '^TestRenderHangCapture' ./pkg/application
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          go test -count=1 -v -timeout 5m -run '^TestEmbedPump' ./internal/webview2/pkg/edge
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Live render hang against a real WebView2
+        env:
+          WAILS_RENDER_FORENSICS_ARTIFACTS: ${{ runner.temp }}\render-forensics
+        run: |
+          go test -count=1 -v -timeout 5m -tags webview2_recovery_test -run '^TestLiveRenderHangCapture$' ./pkg/application
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Live controller recovery with injected failures
+        run: ./scripts/test-webview2-recovery.ps1
+      - name: Upload breadcrumb logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: render-forensics-breadcrumbs
+          path: ${{ runner.temp }}/render-forensics/*.jsonl
+          if-no-files-found: ignore
