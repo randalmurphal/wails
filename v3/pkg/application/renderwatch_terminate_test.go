@@ -14,6 +14,7 @@ type fakeBrowser struct {
 	dead         bool
 	terminated   int
 	closed       int
+	duringWait   func() // runs while the deadline waits for the exit
 }
 
 func (f *fakeBrowser) pid() uint32 { return f.id }
@@ -26,8 +27,13 @@ func (f *fakeBrowser) terminate() error {
 	return f.terminateErr
 }
 
-func (f *fakeBrowser) exited(time.Duration) bool { return f.dead }
-func (f *fakeBrowser) close()                    { f.closed++ }
+func (f *fakeBrowser) exited(wait time.Duration) bool {
+	if wait > 0 && f.duringWait != nil {
+		f.duringWait()
+	}
+	return f.dead
+}
+func (f *fakeBrowser) close() { f.closed++ }
 
 var terminationBase = time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
 
@@ -292,4 +298,52 @@ func TestRenderRecoveryStateDrivesTermination(t *testing.T) {
 			t.Fatalf("still stood down after the window: %q", reason)
 		}
 	})
+}
+
+// A terminated browser can signal its exit later than the deadline waits for
+// it. When WebView2 reports the exit meanwhile, the termination worked: the
+// outcome is "terminated", and nothing stands the watchdog down.
+func TestRenderTerminationExitReportedDuringTheWait(t *testing.T) {
+	s := &renderBrowserTermination{}
+	b := &fakeBrowser{id: 41} // terminate succeeds; the handle never signals
+	s.hold(b)
+	generation := s.arm(1)
+	b.duringWait = func() {
+		// The UI thread: the browser-exited event confirms the exit, claims
+		// the rebuild, and the rebuild replaces the controller.
+		s.browserExited(generation)
+		if !s.claim(generation) {
+			t.Error("the browser-exited event could not claim the rebuild")
+		}
+		s.replaced()
+	}
+	result := s.expire(generation, 1, terminationBase)
+	if result.outcome != renderTerminationDead || result.err != nil {
+		t.Fatalf("outcome %v (err %v), want %v", result.outcome, result.err, renderTerminationDead)
+	}
+	if reason := s.standDownReasonAt(terminationBase); reason != "" {
+		t.Fatalf("the replacement controller's watchdog is stood down: %q", reason)
+	}
+	if s.claim(generation) {
+		t.Fatal("the rebuild was claimed twice")
+	}
+}
+
+// A browser that really is still running stands the watchdog down only while
+// its own controller is the window's.
+func TestRenderTerminationStillAliveAfterTheControllerWasReplaced(t *testing.T) {
+	s := &renderBrowserTermination{}
+	b := &fakeBrowser{id: 41}
+	s.hold(b)
+	generation := s.arm(1)
+	b.duringWait = s.replaced
+	if result := s.expire(generation, 1, terminationBase); result.outcome != renderTerminationStillAlive {
+		t.Fatalf("outcome %v, want %v", result.outcome, renderTerminationStillAlive)
+	}
+	if reason := s.standDownReasonAt(terminationBase); reason != "" {
+		t.Fatalf("the replacement controller's watchdog is stood down over the old browser: %q", reason)
+	}
+	if s.claim(generation) {
+		t.Fatal("a browser never confirmed dead was rebuilt")
+	}
 }

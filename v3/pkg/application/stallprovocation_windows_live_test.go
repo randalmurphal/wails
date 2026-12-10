@@ -807,11 +807,13 @@ func provokeHungClipboard(t *testing.T, d *stallDetector) {
 			break
 		}
 		sentAt, sent := helper.sentSince(readAt)
+		after := "none"
 		if sent {
 			reached++
+			after = sentAt.Sub(readAt).Round(time.Millisecond).String()
 		}
 		t.Logf("CLIPBOARD_READ iteration=%d pageFocused=%s read=%s hungWindowGotSentMessage=%v after=%s",
-			iterations, focused, state, sent, sentAt.Sub(readAt).Round(time.Millisecond))
+			iterations, focused, state, sent, after)
 	}
 	d.report("hung-peer-clipboard", iterations, signature, fmt.Sprintf("focusEmulation=%s readsThatReachedTheHungWindow=%d %s queue=[%s]",
 		emulation, reached, helper.line, helper.queueSummary()))

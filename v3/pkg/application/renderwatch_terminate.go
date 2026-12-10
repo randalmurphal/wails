@@ -221,12 +221,21 @@ func (s *renderBrowserTermination) expire(generation, episode uint64, now time.T
 		result.outcome = renderTerminationStillAlive
 	}
 	s.mu.Lock()
-	if result.outcome == renderTerminationDead {
+	defer s.mu.Unlock()
+	if result.outcome != renderTerminationDead && s.hasExited && s.exited == generation {
+		// WebView2 reported the browser exited while this goroutine waited:
+		// a terminated process can take longer than the wait to signal.
+		result.outcome, result.err = renderTerminationDead, nil
+	}
+	switch {
+	case result.outcome == renderTerminationDead:
 		s.exitedLocked(generation)
-	} else {
+	case s.generation == generation:
+		// Only while this browser's controller is still the window's: a
+		// replacement runs on a different browser, which this one's
+		// failure says nothing about.
 		s.standDown(now.Add(renderTerminationCapWindow), "browser process could not be terminated")
 	}
-	s.mu.Unlock()
 	return result
 }
 

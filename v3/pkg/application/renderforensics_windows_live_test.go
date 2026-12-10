@@ -646,6 +646,7 @@ const (
 	logRebuilding      = "webview2: rebuilding controller"
 	logAttemptFinished = "webview2: controller rebuild attempt finished"
 	logRebuildDone     = "webview2: controller rebuild completed"
+	logEpisodeClosed   = "webview2: render recovery episode closed"
 	logStallDump       = "webview2: render stall; writing an early browser minidump"
 	logSlowPong        = "webview2: slowest render liveness pong in the last minute"
 )
@@ -1640,21 +1641,38 @@ func TestLiveRenderHangSameOrigin(t *testing.T) {
 			old := w.chromium
 			oldBrowser := liveBrowserPID(t, w)
 			t.Logf("suspended every renderer thread; processes: %s", c.l.suspendRenderers(t))
-			ended := func() bool { return r.episode >= 1 && !r.active && !r.rebuildInFlight }
-			if !c.l.main.pumpUntil(120*time.Second, ended) {
+			// The path is read from the reason the episode closed. The
+			// deadline's own line can come up to 2 s after the browser-exited
+			// event already closed the episode and claimed the rebuild, so
+			// its absence does not mean the re-navigation recovered.
+			var closed []liveLogLine
+			if !c.l.main.pumpUntil(120*time.Second, func() bool {
+				closed = c.l.logs.lines(logEpisodeClosed)
+				return len(closed) > 0
+			}) {
 				t.Fatalf("within 120s the episode did not end (active=%v episode=%d rebuildInFlight=%v)", r.active, r.episode, r.rebuildInFlight)
 			}
-			path := "the re-navigation committed"
-			proofBy := time.Now().Add(10 * time.Second)
-			if passed := c.l.logs.lines(logDeadlinePassed); len(passed) > 0 {
-				path = "the deadline " + passed[0].attrs["outcome"]
-				proofBy = passed[0].at.Add(10 * time.Second)
+			reason := closed[0].attrs["reason"]
+			path := "the re-navigation recovered (" + reason + ")"
+			proofBy := closed[0].at.Add(10 * time.Second)
+			if reason == renderWatchdogRebuildReason {
+				path = "the deadline terminated the browser"
+				var passed []liveLogLine
+				if !c.l.main.pumpUntil(30*time.Second, func() bool {
+					passed = c.l.logs.lines(logDeadlinePassed)
+					return w.chromium != old && !r.rebuildInFlight && len(passed) > 0
+				}) {
+					t.Fatalf("within 30s of the termination the window did not come back, or the deadline did not report "+
+						"(replaced=%v rebuildInFlight=%v deadline lines=%d)", w.chromium != old, r.rebuildInFlight, len(passed))
+				}
 				if passed[0].attrs["outcome"] != renderTerminationDead.String() {
-					t.Errorf("the deadline did not terminate the browser: %v", passed[0].attrs)
+					t.Errorf("the deadline reported %v, want %q", passed[0].attrs, renderTerminationDead.String())
 				}
-				if !c.l.main.pumpUntil(30*time.Second, func() bool { return w.chromium != old && !r.rebuildInFlight }) {
-					t.Fatal("the window did not come back after the termination")
+				if reason := r.termination.standDownReasonAt(time.Now()); reason != "" {
+					t.Errorf("the replacement controller's watchdog is stood down: %q", reason)
 				}
+			} else if !c.l.main.pumpUntil(10*time.Second, func() bool { return !r.active && !r.rebuildInFlight }) {
+				t.Fatalf("the episode closed (%s) but recovery did not settle", reason)
 			}
 			navigationStarted := "not reported"
 			if lines := c.l.logs.lines(logNotRecovered); len(lines) > 0 {
