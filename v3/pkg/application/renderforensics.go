@@ -70,7 +70,7 @@ const (
 	renderForensicsEventHang         = "hang"
 	renderForensicsEventDump         = "dump"
 	renderForensicsEventEpisodeEnded = "episode-closed"
-	renderForensicsEventTerminated   = "browser-terminated"
+	renderForensicsEventDeadline     = "recovery-deadline"
 )
 
 // renderProcessRole is what the dump decision reads, so that the decision

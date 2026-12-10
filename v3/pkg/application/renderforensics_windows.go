@@ -429,15 +429,17 @@ func (p *windowsBrowserProcess) exited(wait time.Duration) bool {
 
 func (p *windowsBrowserProcess) close() { _ = windows.CloseHandle(p.handle) }
 
-// recordRenderBrowserTermination appends what an episode's deadline did.
-func (w *windowsWebviewWindow) recordRenderBrowserTermination(result renderTerminationResult, navigationStarted bool) {
+// recordRenderDeadline appends what an episode's deadline did to the browser
+// process: terminated it, or the reason it left it running (the cap, no
+// handle, a refused or failed termination).
+func (w *windowsWebviewWindow) recordRenderDeadline(result renderTerminationResult, navigationStarted bool) {
 	dir := globalApplication.options.Windows.RenderForensicsDir
 	if dir == "" {
 		return
 	}
 	record := renderForensicsRecord{
 		Timestamp: time.Now().UTC().Format(time.RFC3339Nano),
-		Event:     renderForensicsEventTerminated,
+		Event:     renderForensicsEventDeadline,
 		Episode:   result.episode,
 		Window:    uint64(w.parent.id),
 		Reason:    fmt.Sprintf("navigationStarted=%v", navigationStarted),

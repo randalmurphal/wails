@@ -184,6 +184,11 @@ func (s *renderBrowserTermination) expire(generation, episode uint64, now time.T
 		}
 	}
 	s.terminations = recent
+	if s.held != nil {
+		// Every outcome names the browser, including the ones that leave it
+		// running.
+		result.pid = s.held.pid()
+	}
 	switch {
 	case len(recent) >= renderTerminationCap:
 		result.outcome = renderTerminationCapped

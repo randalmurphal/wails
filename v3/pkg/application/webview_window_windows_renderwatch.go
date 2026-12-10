@@ -468,7 +468,7 @@ func (w *windowsWebviewWindow) renderTerminationFinished(result renderTerminatio
 	globalApplication.info("webview2: render recovery re-navigation did not recover the page",
 		"window", w.parent.id, "episode", result.episode, "navigationStarted", navigationStarted,
 		"outcome", result.outcome.String(), "browserPid", result.pid, "error", renderErrorCode(result.err))
-	w.recordRenderBrowserTermination(result, navigationStarted)
+	w.recordRenderDeadline(result, navigationStarted)
 	if result.outcome == renderTerminationDead {
 		w.claimRenderRebuild(result.generation)
 		return

@@ -212,9 +212,13 @@ func TestRenderTerminationCap(t *testing.T) {
 	s := &renderBrowserTermination{}
 	terminateAt := func(episode uint64, at time.Time) (renderTerminationOutcome, *fakeBrowser) {
 		s.replaced()
-		b := &fakeBrowser{id: uint32(episode), dies: true}
+		b := &fakeBrowser{id: uint32(100 + episode), dies: true}
 		s.hold(b)
-		return s.expire(s.arm(episode), episode, at).outcome, b
+		result := s.expire(s.arm(episode), episode, at)
+		if result.pid != b.id {
+			t.Fatalf("episode %d: the %v result names browser %d, want the held browser %d", episode, result.outcome, result.pid, b.id)
+		}
+		return result.outcome, b
 	}
 	if outcome, _ := terminateAt(1, terminationBase); outcome != renderTerminationDead {
 		t.Fatalf("first termination: %v", outcome)

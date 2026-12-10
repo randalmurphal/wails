@@ -705,9 +705,9 @@ func TestLiveRenderHangRebuild(t *testing.T) {
 	if recordNumber(closed["episode"]) != episode || closed["outcome"] != renderWatchdogRebuildReason {
 		t.Errorf("the episode-closed record is not the hang episode closed by the claimed rebuild: %v", closed)
 	}
-	if terminated := firstRenderRecord(records, renderForensicsEventTerminated); terminated == nil ||
+	if terminated := firstRenderRecord(records, renderForensicsEventDeadline); terminated == nil ||
 		terminated["outcome"] != renderTerminationDead.String() || recordNumber(terminated["pid"]) != strconv.FormatUint(uint64(oldBrowser), 10) {
-		t.Errorf("no browser-terminated breadcrumb record for browser %d: %v", oldBrowser, terminated)
+		t.Errorf("no recovery-deadline record that terminated browser %d: %v", oldBrowser, terminated)
 	}
 	if server.answered.Load() == 0 {
 		t.Errorf("the rebuilt controller committed a navigation, but not to the page it restored")
@@ -1353,10 +1353,11 @@ func (c *liveRecoveryCase) awaitRecovery(t *testing.T, old *edge.Chromium, pid u
 	_, records := readLiveBreadcrumb(c.l.dir)
 	found := false
 	for _, record := range records {
-		found = found || (record["event"] == renderForensicsEventTerminated && recordNumber(record["pid"]) == strconv.FormatUint(uint64(pid), 10))
+		found = found || (record["event"] == renderForensicsEventDeadline && record["outcome"] == renderTerminationDead.String() &&
+			recordNumber(record["pid"]) == strconv.FormatUint(uint64(pid), 10))
 	}
 	if !found && c.l.dir != "" {
-		t.Errorf("no browser-terminated breadcrumb record for browser %d", pid)
+		t.Errorf("no recovery-deadline record that terminated browser %d", pid)
 	}
 	return terminatedAt
 }
@@ -1425,6 +1426,21 @@ func TestLiveBrowserStallCap(t *testing.T) {
 	deadline := c.awaitDeadline(t, pid, nil)
 	if deadline.attrs["outcome"] != renderTerminationCapped.String() {
 		t.Fatalf("the third deadline did %v, want the cap", deadline.attrs)
+	}
+	var capped map[string]any
+	c.l.main.pumpUntil(5*time.Second, func() bool {
+		_, records := readLiveBreadcrumb(c.l.dir)
+		for _, record := range records {
+			if record["event"] == renderForensicsEventDeadline && record["outcome"] == renderTerminationCapped.String() {
+				capped = record
+			}
+		}
+		return capped != nil
+	})
+	if capped == nil || recordNumber(capped["pid"]) != strconv.FormatUint(uint64(pid), 10) {
+		t.Errorf("no recovery-deadline record that names browser %d as left running by the cap: %v", pid, capped)
+	} else {
+		t.Logf("CAPPED %v", capped)
 	}
 	browser, err := windows.OpenProcess(windows.SYNCHRONIZE, false, pid)
 	if err != nil {
