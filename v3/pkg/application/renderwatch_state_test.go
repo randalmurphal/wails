@@ -75,7 +75,7 @@ func (h *renderWatchHarness) tick() renderTickOutcome {
 		if h.dispatchFails {
 			return out
 		}
-		h.r.pingDispatched(serial)
+		h.r.pingDispatched(serial, h.now)
 		h.inFlight = append(h.inFlight, serial)
 	}
 	return out
@@ -113,7 +113,7 @@ func (h *renderWatchHarness) nonPong() int {
 	}
 	sent := h.inFlight[0]
 	h.inFlight = nil
-	streak, counted := h.r.nonPongReceived(sent)
+	streak, counted := h.r.nonPongReceived(sent, h.now)
 	if !counted {
 		h.t.Fatalf("non-pong for outstanding serial %d was not counted", sent)
 	}
@@ -206,12 +206,10 @@ func TestRenderWatchStateFirstNavLatchClearedByControllerReplace(t *testing.T) {
 // budget, nothing ever clears the stand-down and the window stays frozen for
 // the life of the process.
 func TestRenderWatchStateFirstNavStandDownIsBounded(t *testing.T) {
-	var r renderRecoveryState
 	now := time.Date(2026, 8, 7, 12, 0, 0, 0, time.UTC)
-	r.start(now)
 	in := renderStandDownInputs{hasHandle: true, controllerReady: true}
-
-	h := &renderWatchHarness{t: t, r: r, in: in, now: now}
+	h := &renderWatchHarness{t: t, in: in, now: now}
+	h.r.start(now)
 
 	// Boot never commits. Tick until the budget expires.
 	deadline := now.Add(renderFirstNavigationStandDownBudget + renderStandDownPingInterval)
@@ -375,12 +373,12 @@ func TestRenderWatchStateNonPongForWrittenOffPingIsIgnored(t *testing.T) {
 	inFlight := h.inFlight
 
 	// The first completion writes all three off.
-	if streak, counted := h.r.nonPongReceived(inFlight[0]); !counted || streak != 1 {
+	if streak, counted := h.r.nonPongReceived(inFlight[0], h.now); !counted || streak != 1 {
 		t.Fatalf("first discard: streak=%d counted=%v, want 1/true", streak, counted)
 	}
 	// Its siblings say nothing new.
 	for _, serial := range inFlight[1:] {
-		streak, counted := h.r.nonPongReceived(serial)
+		streak, counted := h.r.nonPongReceived(serial, h.now)
 		if counted {
 			t.Fatalf("discard for already-written-off serial %d was counted", serial)
 		}
@@ -390,7 +388,7 @@ func TestRenderWatchStateNonPongForWrittenOffPingIsIgnored(t *testing.T) {
 	}
 	// And a completion for a serial that was never dispatched is not evidence
 	// of anything at all.
-	if _, counted := h.r.nonPongReceived(h.r.pingSerial + 100); counted {
+	if _, counted := h.r.nonPongReceived(h.r.pingSerial+100, h.now); counted {
 		t.Fatal("discard for a never-dispatched serial was counted")
 	}
 }
@@ -401,9 +399,9 @@ func TestRenderWatchStatePongSerials(t *testing.T) {
 	var r renderRecoveryState
 	now := time.Date(2026, 8, 7, 12, 0, 0, 0, time.UTC)
 	r.start(now)
-	r.pingDispatched(1)
-	r.pingDispatched(2)
-	r.pingDispatched(3)
+	r.pingDispatched(1, now)
+	r.pingDispatched(2, now)
+	r.pingDispatched(3, now)
 
 	tests := []struct {
 		name   string
@@ -579,7 +577,7 @@ func TestRenderWatchStateStandDownConditions(t *testing.T) {
 		{
 			name: "recovery episode wins over everything",
 			setup: func(r *renderRecoveryState) {
-				r.beginEpisode()
+				r.beginEpisode(time.Now())
 				r.suspended = true
 			},
 			in:   renderStandDownInputs{},
@@ -758,35 +756,23 @@ func TestRenderWatchStateTickIdentityGuard(t *testing.T) {
 	}
 }
 
-func TestRenderWatchStateNavigateDeadlineIdentityGuard(t *testing.T) {
+func TestRenderWatchStateOneEpisodeAtATime(t *testing.T) {
 	var r renderRecoveryState
 	now := time.Date(2026, 8, 7, 12, 0, 0, 0, time.UTC)
 	r.start(now)
 
-	episode, opened := r.beginEpisode()
+	episode, opened := r.beginEpisode(now)
 	if !opened {
 		t.Fatal("the first episode did not open")
 	}
-	if !r.acceptNavigateDeadline(episode) {
-		t.Fatal("the open episode's deadline was rejected")
-	}
 	// A repeat hang signal inside an episode must not open a second one, or
 	// the rebuild could be postponed indefinitely.
-	if again, opened := r.beginEpisode(); opened || again != episode {
+	if again, opened := r.beginEpisode(now); opened || again != episode {
 		t.Fatalf("a second episode opened inside the first: %d, opened=%v", again, opened)
 	}
 	r.endEpisode(now)
-	if r.acceptNavigateDeadline(episode) {
-		t.Fatal("a closed episode's deadline was accepted")
-	}
-	// Superseded by a later episode.
-	next, _ := r.beginEpisode()
-	if r.acceptNavigateDeadline(episode) {
-		t.Fatalf("episode %d's deadline was accepted while episode %d is open", episode, next)
-	}
-	r.stop()
-	if r.acceptNavigateDeadline(next) {
-		t.Fatal("a deadline was accepted after the watchdog stopped")
+	if next, opened := r.beginEpisode(now); !opened || next != episode+1 {
+		t.Fatalf("after the first closed, episode %d opened=%v, want %d", next, opened, episode+1)
 	}
 }
 
@@ -818,7 +804,7 @@ func TestRenderWatchStateStartStopIdempotent(t *testing.T) {
 func TestRenderWatchStateEpisodeEndResetsDeadline(t *testing.T) {
 	h := newRenderWatchHarness(t)
 	h.runTicks(2, false)
-	h.r.beginEpisode()
+	h.r.beginEpisode(time.Now())
 	h.advance(time.Minute)
 
 	if !h.r.endEpisode(h.now) {
@@ -912,10 +898,11 @@ func TestWatchdogStandsDownWhileRecoveryPending(t *testing.T) {
 
 func TestRecoveryNavigationCorrelationRejectsFailedUnrelatedAndSuperseded(t *testing.T) {
 	h := newRenderWatchHarness(t)
-	ep, opened := h.r.beginEpisode()
+	ep, opened := h.r.beginEpisode(time.Now())
 	if !opened || ep == 0 {
 		t.Fatal("failed to open episode")
 	}
+	h.r.termination.arm(ep)
 	h.r.expectRecoveryNavigation()
 
 	// An earlier navigation completing before recovery's NavigationStarting
@@ -968,7 +955,8 @@ func TestRecoveryNavigationCorrelationRejectsFailedUnrelatedAndSuperseded(t *tes
 
 func TestRecoveryProbeConfirmsSlowLoadingLiveDocument(t *testing.T) {
 	h := newRenderWatchHarness(t)
-	ep, _ := h.r.beginEpisode()
+	ep, _ := h.r.beginEpisode(time.Now())
+	h.r.termination.arm(ep)
 	h.r.expectRecoveryNavigation()
 
 	// Before NavigationStarting fires, a probe cannot confirm recovery.
@@ -1066,4 +1054,108 @@ func TestPostRebuildNavigationTrackingHandlesSupersededAndChainedFailures(t *tes
 			t.Fatal("chained navigation 201 failure was not recorded for pending retry")
 		}
 	})
+}
+
+// --- Diagnostics -------------------------------------------------------------
+
+func TestRenderWatchStateSnapshot(t *testing.T) {
+	var r renderRecoveryState
+	t0 := time.Date(2026, 8, 7, 12, 0, 0, 0, time.UTC)
+	r.start(t0)
+
+	// Before any ping goes out, the last-ping age says "never", not "now".
+	if got := r.snapshot(t0.Add(time.Second)).LastPingSentAgeMs; got != -1 {
+		t.Fatalf("LastPingSentAgeMs before any ping = %d, want -1", got)
+	}
+
+	r.pingDispatched(1, t0.Add(5*time.Second))
+	r.recordPong(1, t0.Add(5*time.Second))
+	r.pingDispatched(2, t0.Add(10*time.Second))
+	r.pingDispatched(3, t0.Add(15*time.Second))
+	r.nonPongStreak = 2
+	r.suspended = true
+	r.rebuildInFlight = true
+	r.standDownReason = renderStandDownSuspended
+
+	got := r.snapshot(t0.Add(20 * time.Second))
+	want := renderHangState{
+		PingSerial:        3,
+		LastPongSerial:    1,
+		LastPongAgeMs:     15000,
+		LastPingSentAgeMs: 5000,
+		NonPongStreak:     2,
+		StandDownReason:   renderStandDownSuspended,
+		HostSuspended:     true,
+		RebuildInFlight:   true,
+	}
+	if got != want {
+		t.Fatalf("snapshot = %+v, want %+v", got, want)
+	}
+}
+
+func TestRenderWatchStateIndicatorPaintedPerRebuildAttempt(t *testing.T) {
+	var r renderRecoveryState
+	r.rebuildStarted()
+	if r.indicatorPainted {
+		t.Fatal("a new rebuild attempt starts with the indicator unpainted")
+	}
+	if !r.indicatorPaintedNow() {
+		t.Fatal("first paint of the attempt was not reported as first")
+	}
+	if r.indicatorPaintedNow() {
+		t.Fatal("second paint of the same attempt was reported as first")
+	}
+	// A retry inside the same rebuild (rebuildInFlight already set) is a new
+	// attempt, and its paints are reported again.
+	r.rebuildStarted()
+	if !r.indicatorPaintedNow() {
+		t.Fatal("first paint of a retried attempt was not reported as first")
+	}
+}
+
+// The deadline's report can reach the UI thread after the browser-exited
+// event already closed the episode; it must still see whether that episode's
+// re-navigation started.
+func TestEpisodeNavigatedSurvivesTheEpisodeClosing(t *testing.T) {
+	h := newRenderWatchHarness(t)
+	first, _ := h.r.beginEpisode(time.Now())
+	h.r.expectRecoveryNavigation()
+	if h.r.episodeNavigated(first) {
+		t.Fatal("reported a re-navigation before NavigationStarting")
+	}
+	h.r.navigationStarted(7)
+	if !h.r.episodeNavigated(first) {
+		t.Fatal("open episode: re-navigation started but not reported")
+	}
+	h.r.endEpisode(h.now)
+	if !h.r.episodeNavigated(first) {
+		t.Fatal("closed episode: lost that its re-navigation started")
+	}
+
+	second, _ := h.r.beginEpisode(time.Now())
+	h.r.expectRecoveryNavigation()
+	h.r.endEpisode(h.now)
+	if h.r.episodeNavigated(second) {
+		t.Fatal("closed episode whose re-navigation never started reported as started")
+	}
+	if h.r.episodeNavigated(first) {
+		t.Fatal("only the last closed episode is remembered, but an older one still reported")
+	}
+}
+
+// D3: a probe that reaches the UI thread after the episode's deadline ran must
+// not run script against the stalled controller.
+func TestRecoveryProbeNotDispatchedAfterTheDeadlineRan(t *testing.T) {
+	h := newRenderWatchHarness(t)
+	ep, _ := h.r.beginEpisode(h.now)
+	generation := h.r.termination.arm(ep)
+	h.r.expectRecoveryNavigation()
+	h.r.navigationStarted(7)
+	if !h.r.acceptRecoveryProbe(ep) {
+		t.Fatal("probe not eligible while the deadline is pending")
+	}
+	h.r.termination.expire(generation, ep, h.now)
+	if h.r.acceptRecoveryProbe(ep) {
+		t.Fatal("probe still eligible after the deadline ran")
+	}
 }

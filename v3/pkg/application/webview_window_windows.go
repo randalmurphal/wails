@@ -2920,6 +2920,9 @@ func (w *windowsWebviewWindow) setupChromium(recovering bool) (ready bool) {
 		}
 	}
 
+	// The browser handle is taken here, before the first navigation, so a
+	// browser that stalls before its page ever loads can still be terminated.
+	w.holdRenderBrowserProcess()
 	w.startRequestCancellation(w.navigateInitialPage)
 	return true
 }
@@ -3606,6 +3609,17 @@ func (w *windowsWebviewWindow) processFailed(sender *edge.ICoreWebView2, args *e
 		return
 	}
 
+	// The render watchdog terminated this browser and its episode already
+	// paid for the rebuild: claim it rather than charge the budget again.
+	if generation := w.renderRecovery.termination.current(); kind == edge.COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED &&
+		w.renderRecovery.termination.requestedFor(generation) {
+		globalApplication.info("webview2: browser process exited after the render watchdog terminated it",
+			"window", w.parent.id, "details", processExitDetails(args, false))
+		w.renderRecovery.termination.browserExited(generation)
+		w.claimRenderRebuild(generation)
+		return
+	}
+
 	if w.webviewRecoveryPending {
 		// If a renderer re-navigation was queued for this controller and the
 		// browser process died before it ran, upgrade the queued callback in
@@ -3695,6 +3709,12 @@ func (w *windowsWebviewWindow) processFailed(sender *edge.ICoreWebView2, args *e
 // description) for the process-failed log line. Returns "" when the
 // installed WebView2 runtime predates the interface.
 func processFailureDetails(args *edge.ICoreWebView2ProcessFailedEventArgs) string {
+	return processExitDetails(args, true)
+}
+
+// processExitDetails is processFailureDetails, with the runtime-assigned
+// process description only when withDescription is set.
+func processExitDetails(args *edge.ICoreWebView2ProcessFailedEventArgs, withDescription bool) string {
 	args2 := args.GetICoreWebView2ProcessFailedEventArgs2()
 	if args2 == nil {
 		return ""
@@ -3707,7 +3727,7 @@ func processFailureDetails(args *edge.ICoreWebView2ProcessFailedEventArgs) strin
 	if exitCode, err := args2.GetExitCode(); err == nil {
 		fmt.Fprintf(&b, " exitCode=%d", exitCode)
 	}
-	if desc, err := args2.GetProcessDescription(); err == nil && desc != "" {
+	if desc, err := args2.GetProcessDescription(); withDescription && err == nil && desc != "" {
 		fmt.Fprintf(&b, " process=%q", desc)
 	}
 	return b.String()
@@ -3754,7 +3774,15 @@ func (w *windowsWebviewWindow) rebuildWebViewWithReason(reason string) {
 		// client area and the GDI rebuilding indicator is visible.
 		w.repaintRenderRecoveryIndicator()
 		w.chromium = w.newChromium()
-		if w.setupChromium(true) {
+		started := time.Now()
+		ready := w.setupChromium(true)
+		globalApplication.info("webview2: controller rebuild attempt finished",
+			"window", w.parent.id,
+			"lastEpisode", w.renderRecovery.episode,
+			"ready", ready,
+			"indicatorPainted", w.renderRecovery.indicatorPainted,
+			"elapsedMs", time.Since(started).Milliseconds())
+		if ready {
 			return
 		}
 		if w.isWindowTearingDown() {

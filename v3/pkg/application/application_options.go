@@ -295,6 +295,14 @@ type WindowsOptions struct {
 
 	// Path where the WebView2 stores the user data. If empty %APPDATA%\[BinaryName.exe] will be used.
 	// If the path is not valid, a messagebox will be displayed with the error and the app will exit with error code.
+	//
+	// Every window and every copy of the application that uses the same path
+	// shares one WebView2 browser process. When a page stops running script
+	// and re-navigating it does not recover it within 5 seconds, the render
+	// watchdog terminates that browser process and rebuilds the window's
+	// controller on a new one, so every window sharing the path reloads. The
+	// watchdog does this at most twice in 10 minutes per window; after that,
+	// or when it cannot terminate the process, it leaves the page as it is.
 	WebviewUserDataPath string
 
 	// Path to the directory with WebView2 executables. If empty WebView2 installed in the system will be used.
@@ -334,20 +342,34 @@ type WindowsOptions struct {
 	// created.
 	//
 	// When set, the render watchdog captures evidence at the moment it
-	// declares a renderer hung, BEFORE the recovery escalation rebuilds the
-	// controller and reaps the WebView2 process tree along with the wedged
-	// renderer. Two artifacts land in the directory:
+	// declares a renderer hung, BEFORE the recovery escalation terminates the
+	// WebView2 browser process (see WebviewUserDataPath). Two artifacts land
+	// in the directory:
 	//
-	//   - renderer-hang-<utc>-pid<pid>.dmp: a minidump of each renderer
-	//     process, carrying thread stacks and module lists (not full memory).
-	//     At most 3 are retained; the oldest are deleted as new ones land.
+	//   - renderer-hang-<utc>-<kind>-pid<pid>.dmp: a minidump of each
+	//     renderer process, the browser process and the GPU process
+	//     (<kind> is renderer, browser or gpu), carrying thread stacks and
+	//     module lists (not full memory). All dumps of one hang share the
+	//     same <utc> stamp. The dumps of the 3 most recent hangs are
+	//     retained; older hangs' dumps are deleted as new ones land.
+	//   - renderer-stall-<utc>-browser-pid<pid>.dmp: one minidump of the
+	//     browser process, written when two liveness pings in a row go
+	//     unanswered (about 10s), before any hang is declared and with no
+	//     recovery action. At most one per browser process per 10 minutes;
+	//     the 3 most recent are retained, separately from the hang dumps.
 	//   - render-hang-breadcrumbs.jsonl: an append-only flat-JSON log of the
-	//     hang, the dump attempts and the episode's outcome. Capped at 256KB,
-	//     oldest records dropped first.
+	//     hang (with a snapshot of the watchdog and host window state),
+	//     the dump attempts, what the deadline did to the browser process,
+	//     and the episode's outcome; and of each early stall dump and how
+	//     that stall ended (a late answer, or a hang). It holds numbers,
+	//     flags and file names only. Capped at 256KB, oldest records dropped
+	//     first.
 	//
-	// Capture runs on a background goroutine and cannot delay or alter
-	// recovery. Requires WebView2 Runtime 99.0.1150.38 or later for process
-	// enumeration (ICoreWebView2Environment8). Windows only.
+	// Capture runs on a background goroutine and changes no recovery
+	// decision; writing a dump can briefly pause the process being dumped.
+	// Requires WebView2 Runtime 99.0.1150.38 or later for process
+	// enumeration (ICoreWebView2Environment8); without it, only the browser
+	// process is dumped. Windows only.
 	RenderForensicsDir string
 }
 

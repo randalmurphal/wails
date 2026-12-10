@@ -13,13 +13,15 @@ import "time"
 // delegates every decision here.
 //
 // All state here is main-thread only: WebView2 raises its callbacks on the
-// message loop, and every timer callback hops back onto it with InvokeAsync
-// before touching anything. Nothing in this file takes a lock, and nothing in
-// it may be called from another goroutine.
+// message loop, and the ping and probe timer callbacks hop back onto it with
+// InvokeAsync before touching anything. Nothing in this file takes a lock, and nothing in
+// it may be called from another goroutine. The one exception is the
+// termination field, which the deadline timer's goroutine also uses and which
+// guards itself (renderwatch_terminate.go).
 
 const (
 	// renderRecoveryNavigateDeadline bounds how long the recovery
-	// re-navigation gets to commit before the controller is rebuilt. The
+	// re-navigation gets to commit before the browser process is terminated. The
 	// re-navigation only ever targets lastNavigatedURL — for a packaged app
 	// a local asset-server URL that commits in well under a second on a
 	// healthy renderer — so overrunning this means the renderer main thread
@@ -155,14 +157,20 @@ type renderRecoveryState struct {
 	pingTimer *time.Timer
 
 	// pingSerial is the serial of the most recently dispatched ping, and
-	// lastPongSerial the highest serial the renderer has answered. Each ping
-	// carries its serial as the script body and gets it back as the script
-	// result, so pongs correlate exactly — a completion left over from
+	// lastPongSerial the highest serial the renderer has answered. Each ping's
+	// completion handler keeps the serial it was sent with, so pongs
+	// correlate exactly — a completion left over from
 	// before a stand-down can never be mistaken for proof of current
 	// liveness. lastPongAt is when the renderer last proved it runs script.
 	pingSerial     uint64
 	lastPongSerial uint64
 	lastPongAt     time.Time
+
+	// lastPingAt is when the most recent ping was dispatched; zero until the
+	// first one. Diagnostic only: it goes into the hang snapshot so that a
+	// reader can tell "pings went out and were not answered" from "pings
+	// stopped going out".
+	lastPingAt time.Time
 
 	// nonPongStreak counts consecutive ExecuteScript completions that were
 	// not pongs — a failure HRESULT, or an S_OK whose result is not the
@@ -201,11 +209,58 @@ type renderRecoveryState struct {
 	recoveryNavID       uint64
 	recoveryNavFailed   bool
 
+	// closedEpisode and closedEpisodeNavigated keep whether the last closed
+	// episode's re-navigation started. The deadline's report can reach the
+	// UI thread after the browser-exited event already closed the episode.
+	closedEpisode          uint64
+	closedEpisodeNavigated bool
+
 	// rebuildInFlight spans a controller rebuild: set when rebuildWebView is
 	// entered, cleared by a successful navigation into the replacement
 	// controller or when recovery gives up / stops. It drives the host's GDI
 	// "rebuilding" indicator while no WebView2 child HWND covers the window.
 	rebuildInFlight bool
+
+	// indicatorPainted records whether the "rebuilding" indicator has been
+	// painted since the current rebuild attempt started. Diagnostic only.
+	indicatorPainted bool
+
+	// termination is what an episode's deadline uses to terminate the
+	// browser process. Unlike everything above, it is also used by the
+	// deadline timer's goroutine, and guards itself.
+	termination renderBrowserTermination
+
+	// stall is the open stall, if any, and the slow-pong window.
+	stall renderStallWatch
+}
+
+// snapshot fills the watchdog half of the hang snapshot. The host adds the
+// window half.
+func (r *renderRecoveryState) snapshot(now time.Time) renderHangState {
+	state := renderHangState{
+		PingSerial:        r.pingSerial,
+		LastPongSerial:    r.lastPongSerial,
+		LastPongAgeMs:     now.Sub(r.lastPongAt).Milliseconds(),
+		LastPingSentAgeMs: -1,
+		NonPongStreak:     r.nonPongStreak,
+		StandDownReason:   r.standDownReason,
+		HostSuspended:     r.suspended,
+		RebuildInFlight:   r.rebuildInFlight,
+	}
+	if !r.lastPingAt.IsZero() {
+		state.LastPingSentAgeMs = now.Sub(r.lastPingAt).Milliseconds()
+	}
+	return state
+}
+
+// indicatorPaintedNow records that the rebuilding indicator was painted, and
+// reports whether this was the first paint of the current rebuild attempt.
+func (r *renderRecoveryState) indicatorPaintedNow() bool {
+	if r.indicatorPainted {
+		return false
+	}
+	r.indicatorPainted = true
+	return true
 }
 
 // start brings the watchdog up. Reports false if it was already running, in
@@ -244,6 +299,10 @@ func (r *renderRecoveryState) stop() bool {
 	r.awaitingRecoveryNav = false
 	r.recoveryNavID = 0
 	r.recoveryNavFailed = false
+	// The window is going away: its browser process handle with it, and any
+	// open stall ends here so its record gets an end.
+	r.termination.replaced()
+	r.stall.end(renderStallEndedStopped, time.Now())
 	// The window is being destroyed: no rebuild is in flight any more.
 	r.rebuildInFlight = false
 	return true
@@ -284,14 +343,6 @@ func (r *renderRecoveryState) stopRecoveryProbeTimer() {
 // current run.
 func (r *renderRecoveryState) acceptTick(cycle uint64) bool {
 	return r.running && r.pingCycle == cycle
-}
-
-// acceptNavigateDeadline reports whether a navigate deadline that fired for
-// episode should still escalate. The deadline can have been cancelled, or
-// superseded by a later episode, while its callback was in flight to the main
-// thread.
-func (r *renderRecoveryState) acceptNavigateDeadline(episode uint64) bool {
-	return r.running && r.active && r.episode == episode
 }
 
 // pingTickInterval is how long the next tick should be armed for. See
@@ -337,9 +388,14 @@ type renderStandDownInputs struct {
 // pinging impossible — a suspended webview, which runs no script by design —
 // is state this host sets itself, and Windows cannot flip it underneath us.
 func (r *renderRecoveryState) standDownReasonAt(in renderStandDownInputs, now time.Time) string {
+	// A deadline could not terminate the browser, or the termination cap is
+	// reached: detecting another hang could only end the same way.
+	termination := r.termination.standDownReasonAt(now)
 	switch {
 	case r.active || in.recoveryPending:
 		return renderStandDownRecovering
+	case termination != "":
+		return termination
 	case !in.hasHandle:
 		return renderStandDownNoHandle
 	case r.suspended:
@@ -396,6 +452,12 @@ type renderTickOutcome struct {
 	// missed and silent describe the hang, set only for renderTickRecover.
 	missed uint64
 	silent time.Duration
+
+	// stallSince is set, only for renderTickPing, on the tick that noticed a
+	// stall: when its oldest unanswered ping went out. stallMissed is how
+	// many pings were unanswered then.
+	stallSince  time.Time
+	stallMissed uint64
 }
 
 // tick runs one watchdog tick: re-evaluate the stand-down conditions, apply
@@ -418,6 +480,15 @@ func (r *renderRecoveryState) tick(in renderStandDownInputs, now time.Time) rend
 		return out
 	}
 	out.action = renderTickPing
+	if missed >= renderStallMisses {
+		since, ok := r.stall.sentAt(r.lastPongSerial + 1)
+		if !ok {
+			since = r.lastPongAt
+		}
+		if r.stall.begin(since) {
+			out.stallSince, out.stallMissed = since, missed
+		}
+	}
 	return out
 }
 
@@ -459,6 +530,7 @@ func (r *renderRecoveryState) applyStandUp(now time.Time) string {
 // moves lastPongAt forward, which is a claim that the renderer is known-good
 // as of now. Only call it where that claim is true.
 func (r *renderRecoveryState) resetPingDeadline(now time.Time) {
+	r.stall.end(renderStallEndedWrittenOff, now)
 	r.lastPongSerial = r.pingSerial
 	r.lastPongAt = now
 	r.nonPongStreak = 0
@@ -484,8 +556,10 @@ func (r *renderRecoveryState) nextPingSerial() uint64 {
 // pingDispatched records that the ping carrying serial reached the browser. A
 // ping that was never dispatched must not count against the hang deadline —
 // no completion can arrive for it.
-func (r *renderRecoveryState) pingDispatched(serial uint64) {
+func (r *renderRecoveryState) pingDispatched(serial uint64, now time.Time) {
 	r.pingSerial = serial
+	r.lastPingAt = now
+	r.stall.dispatched(serial, now)
 }
 
 // renderPingScript is the constant JavaScript expression evaluated by each
@@ -527,6 +601,7 @@ func (r *renderRecoveryState) recordPong(serial uint64, now time.Time) bool {
 	}
 	r.lastPongSerial = serial
 	r.lastPongAt = now
+	r.stall.answered(serial, now)
 	return true
 }
 
@@ -554,10 +629,11 @@ func (r *renderRecoveryState) recordPong(serial uint64, now time.Time) bool {
 // browser process answering, so the failure is a broken document rather than
 // a wedged main thread, and a controller rebuild is the wrong response. The
 // streak this returns is what makes it visible instead.
-func (r *renderRecoveryState) nonPongReceived(sent uint64) (int, bool) {
+func (r *renderRecoveryState) nonPongReceived(sent uint64, now time.Time) (int, bool) {
 	if !r.pingIsOutstanding(sent) {
 		return r.nonPongStreak, false
 	}
+	r.stall.end(renderStallEndedWrittenOff, now)
 	r.lastPongSerial = r.pingSerial
 	r.nonPongStreak++
 	return r.nonPongStreak, true
@@ -588,6 +664,15 @@ func (r *renderRecoveryState) navigationStarted(navID uint64) {
 	}
 	r.recoveryNavID = navID
 	r.recoveryNavFailed = false
+}
+
+// episodeNavigated reports whether episode's re-navigation started, whether
+// the episode is still open or is the one that closed last.
+func (r *renderRecoveryState) episodeNavigated(episode uint64) bool {
+	if r.active && r.episode == episode {
+		return r.recoveryNavID != 0
+	}
+	return r.closedEpisode == episode && r.closedEpisodeNavigated
 }
 
 // hasFailedRebuildNavigation reports whether the replacement controller's
@@ -635,10 +720,13 @@ func (r *renderRecoveryState) acceptNavigationCompleted(isSuccess bool, navErr e
 }
 
 // acceptRecoveryProbe reports whether a mid-episode liveness probe is still
-// eligible to confirm a slow-loading live document for episode.
+// eligible to confirm a slow-loading live document for episode. Once the
+// episode's deadline has run, the probe would only run script against the
+// controller whose browser it just terminated.
 func (r *renderRecoveryState) acceptRecoveryProbe(episode uint64) bool {
 	return r.running && r.active && r.episode == episode &&
-		r.awaitingRecoveryNav && r.recoveryNavID != 0 && !r.recoveryNavFailed
+		r.awaitingRecoveryNav && r.recoveryNavID != 0 && !r.recoveryNavFailed &&
+		r.termination.armed(episode)
 }
 
 // recordRecoveryProbeResult reports whether a recovery liveness probe response
@@ -675,6 +763,7 @@ func (r *renderRecoveryState) navigationCommitted(now time.Time) bool {
 func (r *renderRecoveryState) rebuildStarted() bool {
 	r.recoveryNavID = 0
 	r.recoveryNavFailed = false
+	r.indicatorPainted = false
 	if r.rebuildInFlight {
 		return false
 	}
@@ -700,6 +789,7 @@ func (r *renderRecoveryState) rebuildFailed() bool {
 // cold start in every sense, including for the first-navigation budget, which
 // restarts here.
 func (r *renderRecoveryState) controllerReplaced(now time.Time) {
+	r.termination.replaced()
 	r.suspended = false
 	r.firstNavigationDone = false
 	r.standDownSince = now
@@ -710,10 +800,15 @@ func (r *renderRecoveryState) controllerReplaced(now time.Time) {
 // false when one is already open: repeat hang signals during an episode are
 // informational, and extending the deadline for each one would let a renderer
 // that keeps reporting itself unresponsive postpone the rebuild indefinitely.
-func (r *renderRecoveryState) beginEpisode() (uint64, bool) {
-	if r.active {
+//
+// It also refuses while a termination stand-down holds: the controller whose
+// browser the deadline could not terminate must not be re-navigated, whichever
+// hang signal asks.
+func (r *renderRecoveryState) beginEpisode(now time.Time) (uint64, bool) {
+	if r.active || r.termination.standDownReasonAt(now) != "" {
 		return r.episode, false
 	}
+	r.stall.end(renderStallEndedEscalated, now)
 	r.active = true
 	r.episode++
 	return r.episode, true
@@ -725,8 +820,10 @@ func (r *renderRecoveryState) endEpisode(now time.Time) bool {
 	if !r.active {
 		return false
 	}
+	r.termination.disarm(r.episode)
 	r.stopNavigateTimer()
 	r.stopRecoveryProbeTimer()
+	r.closedEpisode, r.closedEpisodeNavigated = r.episode, r.recoveryNavID != 0
 	r.active = false
 	r.awaitingRecoveryNav = false
 	r.recoveryNavID = 0
