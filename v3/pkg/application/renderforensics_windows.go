@@ -248,8 +248,11 @@ func runRenderHangCapture(capture renderHangCapture) {
 			PID:       target.PID,
 			Kind:      target.Kind,
 		}
+		started := time.Now()
 		name, size, failure := writeRenderMiniDump(capture.dir, now, target.Kind, target.PID)
 		record.File = name
+		// How long the write took: the dump pauses the process it reads.
+		record.DurationMs = time.Since(started).Milliseconds()
 		if failure != "" {
 			record.Result = renderForensicsResultFailed
 			record.Error = failure
