@@ -56,6 +56,8 @@ type renderStallWatch struct {
 	// since is when the oldest unanswered ping went out.
 	open  bool
 	since time.Time
+	// job is the early dump the open stall was given, or nil.
+	job *renderStallJob
 
 	// ended is the stall that ended and has not been reported yet.
 	ended    renderStallEnd
@@ -72,6 +74,7 @@ type renderStallWatch struct {
 type renderStallEnd struct {
 	how    string
 	waited time.Duration
+	job    *renderStallJob // the early dump the stall was given, or nil
 }
 
 func (s *renderStallWatch) dispatched(serial uint64, at time.Time) {
@@ -99,9 +102,12 @@ func (s *renderStallWatch) end(how string, now time.Time) {
 	if !s.open {
 		return
 	}
+	if s.job != nil {
+		s.job.end() // a dump that has not reached the native call is dropped
+	}
 	s.open = false
-	s.ended = renderStallEnd{how: how, waited: now.Sub(s.since)}
-	s.hasEnded = true
+	s.ended = renderStallEnd{how: how, waited: now.Sub(s.since), job: s.job}
+	s.job, s.hasEnded = nil, true
 }
 
 // takeEnd returns the stall that ended since the last call, once.

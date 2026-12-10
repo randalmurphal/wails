@@ -353,8 +353,8 @@ func (d *stallDetector) dumpAndSymbolize(tag string, uiThread uint32, symbolize 
 	results := make(chan [2]dump, 1)
 	go func() {
 		var out [2]dump
-		out[0].name, out[0].size, out[0].failure = writeRenderMiniDump(d.l.dir, renderForensicsDumpPrefix, now, tag+"-browser", browserID)
-		out[1].name, out[1].size, out[1].failure = writeRenderMiniDump(d.l.dir, renderForensicsDumpPrefix, now, tag+"-host", uint32(os.Getpid()))
+		out[0].name, out[0].size, out[0].failure = writeRenderMiniDump(d.l.dir, renderForensicsDumpPrefix, now, tag+"-browser", browserID, nil)
+		out[1].name, out[1].size, out[1].failure = writeRenderMiniDump(d.l.dir, renderForensicsDumpPrefix, now, tag+"-host", uint32(os.Getpid()), nil)
 		results <- out
 	}()
 	var dumps [2]dump

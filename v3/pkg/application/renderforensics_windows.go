@@ -57,6 +57,10 @@ var (
 // append, a trim and a retention sweep over the same two paths.
 var renderForensicsWriteMu sync.Mutex
 
+// renderDumpSkipped is writeRenderMiniDump's failure for an early dump it
+// skipped at its last check.
+const renderDumpSkipped = "skipped"
+
 // renderForensicsDumpMu serialises all calls into dbghelp!MiniDumpWriteDump.
 // DbgHelp is explicitly single-threaded per process; concurrent calls can
 // corrupt memory.
@@ -243,7 +247,7 @@ func runRenderHangCapture(capture renderHangCapture) {
 			Kind:      target.Kind,
 		}
 		started := time.Now()
-		name, size, failure := writeRenderMiniDump(capture.dir, renderForensicsDumpPrefix, now, target.Kind, target.PID)
+		name, size, failure := writeRenderMiniDump(capture.dir, renderForensicsDumpPrefix, now, target.Kind, target.PID, nil)
 		record.File = name
 		// How long the write took: the dump pauses the process it reads.
 		record.DurationMs = time.Since(started).Milliseconds()
@@ -268,15 +272,11 @@ func runRenderHangCapture(capture renderHangCapture) {
 // failure it returns a step name and an error number, safe to record as is.
 // All DbgHelp calls are serialized process-wide because MiniDumpWriteDump is
 // not thread-safe.
-func writeRenderMiniDump(dir, prefix string, now time.Time, kind string, pid uint32) (string, int64, string) {
-	renderForensicsDumpMu.Lock()
-	defer renderForensicsDumpMu.Unlock()
-	return writeRenderMiniDumpLocked(dir, prefix, now, kind, pid)
-}
-
-// writeRenderMiniDumpLocked is writeRenderMiniDump with renderForensicsDumpMu
-// held by the caller.
-func writeRenderMiniDumpLocked(dir, prefix string, now time.Time, kind string, pid uint32) (string, int64, string) {
+//
+// The dump writer is held only around the native call. An early dump passes
+// its job: it skips, returning renderDumpSkipped, if its stall ended or the
+// writer is busy at that moment. A hang capture passes nil and waits.
+func writeRenderMiniDump(dir, prefix string, now time.Time, kind string, pid uint32, job *renderStallJob) (string, int64, string) {
 
 	// Find rather than Call-and-pray: LazyProc.Call panics when the DLL or
 	// the entry point is missing, and this runs on a goroutine.
@@ -300,6 +300,13 @@ func writeRenderMiniDumpLocked(dir, prefix string, now time.Time, kind string, p
 		return name, 0, "create file " + renderErrorCode(err)
 	}
 
+	if job == nil {
+		renderForensicsDumpMu.Lock()
+	} else if !job.begin(renderForensicsDumpMu.TryLock) {
+		_ = file.Close()
+		_ = os.Remove(path)
+		return name, 0, renderDumpSkipped
+	}
 	written, _, callErr := procMiniDumpWriteDump.Call(
 		uintptr(handle),
 		uintptr(pid),
@@ -309,6 +316,7 @@ func writeRenderMiniDumpLocked(dir, prefix string, now time.Time, kind string, p
 		0, // UserStreamParam
 		0, // CallbackParam
 	)
+	renderForensicsDumpMu.Unlock()
 	if written == 0 {
 		_ = file.Close()
 		// A failed dump leaves a truncated file behind that looks like
@@ -330,11 +338,11 @@ func writeRenderMiniDumpLocked(dir, prefix string, now time.Time, kind string, p
 // appendRenderBreadcrumb appends one record to the JSONL log and enforces its
 // size cap. Failures are logged and never fatal — forensics must not be able
 // to take the app down.
-func appendRenderBreadcrumb(dir string, record renderForensicsRecord) {
+func appendRenderBreadcrumb(dir string, record renderForensicsRecord) bool {
 	line, err := renderForensicsLine(record)
 	if err != nil {
 		globalApplication.error("webview2: could not encode a render-hang breadcrumb: %v", err)
-		return
+		return false
 	}
 	path := filepath.Join(dir, renderForensicsBreadcrumbFile)
 
@@ -344,19 +352,20 @@ func appendRenderBreadcrumb(dir string, record renderForensicsRecord) {
 	file, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
 	if err != nil {
 		globalApplication.error("webview2: could not open the render-hang breadcrumb log (error %s)", renderErrorCode(err))
-		return
+		return false
 	}
 	_, writeErr := file.Write(line)
 	closeErr := file.Close()
 	if writeErr != nil {
 		globalApplication.error("webview2: could not append to the render-hang breadcrumb log (error %s)", renderErrorCode(writeErr))
-		return
+		return false
 	}
 	if closeErr != nil {
 		globalApplication.error("webview2: could not close the render-hang breadcrumb log (error %s)", renderErrorCode(closeErr))
-		return
+		return false
 	}
 	trimRenderBreadcrumbFile(path)
+	return true
 }
 
 // trimRenderBreadcrumbFile rewrites the log with its newest half once it is
@@ -499,32 +508,31 @@ func (w *windowsWebviewWindow) captureRenderStall(since time.Time, missed uint64
 		renderHangState: w.renderHangSnapshot(),
 	}
 	job := newRenderStallJob()
-	w.renderStallDump = job
+	w.renderRecovery.stall.job = job
 	go func() {
 		defer handlePanic()
-		defer close(job.done)
-		runRenderStallCapture(dir, record, job)
+		start := writeRenderStallDump(dir, record, job)
+		job.settle(start)
+		if start != renderStallNotRecorded {
+			evictOldRenderDumps(dir, renderForensicsStallDumpPrefix)
+		}
 	}()
 }
 
-// runRenderStallCapture writes the early dump, its breadcrumb record, and the
-// stall series' retention, unless the job is to be skipped.
-func runRenderStallCapture(dir string, record renderForensicsRecord, job *renderStallJob) {
-	free := renderForensicsDumpMu.TryLock()
-	if free {
-		defer renderForensicsDumpMu.Unlock()
-	}
-	if why := job.skipReason(free); why != "" {
-		globalApplication.info("webview2: early stall minidump skipped", "pid", record.PID, "why", why)
-		return
-	}
+// writeRenderStallDump writes the early dump and its breadcrumb record, unless
+// the job is skipped, and reports what became of the record.
+func writeRenderStallDump(dir string, record renderForensicsRecord, job *renderStallJob) renderStallStart {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		globalApplication.error("webview2: render-hang forensics directory is unusable (error %s)", renderErrorCode(err))
-		return
+		return renderStallNotRecorded
 	}
 	now := time.Now().UTC()
 	record.Timestamp = now.Format(time.RFC3339Nano)
-	name, size, failure := writeRenderMiniDumpLocked(dir, renderForensicsStallDumpPrefix, now, record.Kind, record.PID)
+	name, size, failure := writeRenderMiniDump(dir, renderForensicsStallDumpPrefix, now, record.Kind, record.PID, job)
+	if failure == renderDumpSkipped {
+		globalApplication.info("webview2: early stall minidump skipped", "pid", record.PID, "why", job.skipReason())
+		return renderStallNotRecorded
+	}
 	record.File = name
 	record.DurationMs = time.Since(now).Milliseconds()
 	if failure != "" {
@@ -536,9 +544,10 @@ func runRenderStallCapture(dir string, record renderForensicsRecord, job *render
 		record.Bytes = size
 		globalApplication.info("webview2: early stall minidump written", "pid", record.PID, "file", name, "bytes", size)
 	}
-	appendRenderBreadcrumb(dir, record)
-	job.wrote = true
-	evictOldRenderDumps(dir, renderForensicsStallDumpPrefix)
+	if !appendRenderBreadcrumb(dir, record) {
+		return renderStallRecordFailed
+	}
+	return renderStallRecorded
 }
 
 // reportRenderStall logs the slowest pong of the last minute when it was slow,
@@ -555,13 +564,7 @@ func (w *windowsWebviewWindow) reportRenderStall() {
 	if !ok {
 		return
 	}
-	job := w.renderStallDump
-	w.renderStallDump = nil
-	if job != nil {
-		// A dump that has not started yet is dropped.
-		job.ended.Store(true)
-	}
-	if job == nil {
+	if ended.job == nil {
 		globalApplication.debug("webview2: render stall ended",
 			"window", w.parent.id, "how", ended.how, "waitedMs", ended.waited.Milliseconds())
 		return
@@ -581,12 +584,11 @@ func (w *windowsWebviewWindow) reportRenderStall() {
 	dir := globalApplication.options.Windows.RenderForensicsDir
 	go func() {
 		defer handlePanic()
-		select {
-		case <-job.done:
-			if job.wrote {
-				appendRenderBreadcrumb(dir, record)
-			}
-		case <-time.After(time.Minute):
+		switch ended.job.startRecord(time.Minute) {
+		case renderStallRecorded:
+			appendRenderBreadcrumb(dir, record)
+		case renderStallRecordFailed:
+			globalApplication.error("webview2: early stall end not recorded: its start record could not be written")
 		}
 	}()
 }

@@ -202,3 +202,29 @@ func TestRenderStallEndsWhenTheWatchdogStops(t *testing.T) {
 		t.Fatalf("stall end = %+v (reported %v), want %q", end, ended, renderStallEndedStopped)
 	}
 }
+
+// 1a: every transition that ends a stall ends its dump job at once, before
+// any watchdog report.
+func TestRenderStallEndEndsItsDumpJob(t *testing.T) {
+	for name, end := range map[string]func(h *renderWatchHarness){
+		"pong":        func(h *renderWatchHarness) { h.pong() },
+		"navigation":  func(h *renderWatchHarness) { h.r.navigationCommitted(h.now) },
+		"replacement": func(h *renderWatchHarness) { h.r.controllerReplaced(h.now) },
+		"escalation":  func(h *renderWatchHarness) { h.r.beginEpisode(h.now) },
+		"stop":        func(h *renderWatchHarness) { h.r.stop() },
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newRenderWatchHarness(t)
+			h.stallTicks()
+			job := newRenderStallJob()
+			h.r.stall.job = job
+			end(h)
+			if job.begin(func() bool { return true }) {
+				t.Fatal("the dump job could still begin after its stall ended")
+			}
+			if ended, ok := h.r.stall.takeEnd(); !ok || ended.job != job {
+				t.Fatalf("the stall end does not carry its job: %+v %v", ended, ok)
+			}
+		})
+	}
+}

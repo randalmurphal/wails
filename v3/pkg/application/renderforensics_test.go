@@ -524,18 +524,48 @@ func TestRenderDumpNamesMustFullyParse(t *testing.T) {
 	}
 }
 
-// D1, D2: the early dump is dropped once its stall ended, and skipped while
-// the dump writer is busy.
-func TestRenderStallJobSkips(t *testing.T) {
-	job := newRenderStallJob()
-	if why := job.skipReason(true); why != "" {
-		t.Fatalf("an open stall with a free writer was skipped: %q", why)
-	}
-	if why := job.skipReason(false); why != "the dump writer is busy" {
-		t.Fatalf("busy writer: skip reason %q", why)
-	}
-	job.ended.Store(true)
-	if why := job.skipReason(true); why != "the stall ended before the dump" {
-		t.Fatalf("ended stall: skip reason %q", why)
-	}
+// The early dump job: the stall ends it at once, the worker's last check sits
+// right before the native dump, and the end record pairs on the start record.
+func TestRenderStallJob(t *testing.T) {
+	free := func() bool { return true }
+	busy := func() bool { return false }
+	t.Run("ended before the dump", func(t *testing.T) {
+		job := newRenderStallJob()
+		job.end()
+		if job.begin(func() bool { t.Fatal("took the dump writer for an ended stall"); return true }) {
+			t.Fatal("dumped after the stall ended")
+		}
+		if why := job.skipReason(); why != "the stall ended before the dump" {
+			t.Fatalf("skip reason %q", why)
+		}
+	})
+	t.Run("writer busy", func(t *testing.T) {
+		job := newRenderStallJob()
+		if job.begin(busy) || job.skipReason() != "the dump writer is busy" {
+			t.Fatalf("busy writer: began, or skip reason %q", job.skipReason())
+		}
+	})
+	t.Run("ended after the dump began", func(t *testing.T) {
+		job := newRenderStallJob()
+		if !job.begin(free) {
+			t.Fatal("an open stall with a free writer did not dump")
+		}
+		job.end() // too late to stop it: the end record still pairs with it
+		job.settle(renderStallRecorded)
+		if got := job.startRecord(time.Second); got != renderStallRecorded {
+			t.Fatalf("start record %v, want recorded", got)
+		}
+	})
+	t.Run("start record failed", func(t *testing.T) {
+		job := newRenderStallJob()
+		job.settle(renderStallRecordFailed)
+		if got := job.startRecord(time.Second); got != renderStallRecordFailed {
+			t.Fatalf("start record %v, want failed", got)
+		}
+	})
+	t.Run("never settled", func(t *testing.T) {
+		if got := newRenderStallJob().startRecord(time.Millisecond); got != renderStallNotRecorded {
+			t.Fatalf("start record %v, want not recorded", got)
+		}
+	})
 }

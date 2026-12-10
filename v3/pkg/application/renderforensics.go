@@ -10,7 +10,6 @@ import (
 	"sort"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -481,28 +480,78 @@ func trimRenderBreadcrumbs(content []byte, maxBytes int) ([]byte, bool) {
 	return content[cut:], true
 }
 
-// renderStallJob is one early dump request. The UI thread ends it when its
-// stall ends; the worker checks just before it dumps, so a dump never pauses a
-// browser that already recovered.
+// renderStallStart is what became of an early dump's start record.
+type renderStallStart int
+
+const (
+	renderStallNotRecorded  renderStallStart = iota // no dump was taken
+	renderStallRecordFailed                         // a dump was taken; its record could not be appended
+	renderStallRecorded
+)
+
+// renderStallJob is one early dump. The stall ends it the moment the stall
+// ends; the worker's last check sits right before the native dump call, so a
+// dump never pauses a browser that already recovered. The worker settles the
+// start record right after appending it, before retention, and the stall's
+// end record pairs on that.
 type renderStallJob struct {
-	ended atomic.Bool
-	wrote bool // set by the worker before done closes
-	done  chan struct{}
+	mu      sync.Mutex
+	ended   bool
+	skipped string
+	start   renderStallStart
+	settled chan struct{}
 }
 
 func newRenderStallJob() *renderStallJob {
-	return &renderStallJob{done: make(chan struct{})}
+	return &renderStallJob{settled: make(chan struct{})}
 }
 
-// skipReason is why the worker must not dump now, or "". writerFree reports
-// whether the worker got the dump writer without waiting: queueing behind
-// another dump would land the pause nearer the hang deadline.
-func (j *renderStallJob) skipReason(writerFree bool) string {
+// end marks the job's stall over.
+func (j *renderStallJob) end() {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	j.ended = true
+}
+
+// begin is the worker's last check before the native dump call. tryLock takes
+// the dump writer without waiting: queueing behind another dump would land
+// the pause nearer the hang deadline. The writer is held exactly when begin
+// reports true.
+func (j *renderStallJob) begin(tryLock func() bool) bool {
+	j.mu.Lock()
+	defer j.mu.Unlock()
 	switch {
-	case j.ended.Load():
-		return "the stall ended before the dump"
-	case !writerFree:
-		return "the dump writer is busy"
+	case j.ended:
+		j.skipped = "the stall ended before the dump"
+	case !tryLock():
+		j.skipped = "the dump writer is busy"
 	}
-	return ""
+	return j.skipped == ""
+}
+
+// skipReason is why the worker did not dump, or "".
+func (j *renderStallJob) skipReason() string {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return j.skipped
+}
+
+// settle records what became of the start record. The worker calls it once.
+func (j *renderStallJob) settle(start renderStallStart) {
+	j.mu.Lock()
+	j.start = start
+	j.mu.Unlock()
+	close(j.settled)
+}
+
+// startRecord waits up to wait for the worker to settle the start record.
+func (j *renderStallJob) startRecord(wait time.Duration) renderStallStart {
+	select {
+	case <-j.settled:
+	case <-time.After(wait):
+		return renderStallNotRecorded
+	}
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return j.start
 }
