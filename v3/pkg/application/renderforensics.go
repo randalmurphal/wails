@@ -42,8 +42,9 @@ const (
 	// One capture writes several files (renderer, browser, GPU), so retention
 	// counts captures, not files: counting files would let one capture evict
 	// the previous one. Dumps of this shape (thread stacks, no full memory)
-	// run tens of megabytes each; keeping three captures means a repeat
-	// within one session still leaves the first occurrence on disk.
+	// run from tens to hundreds of kilobytes each; keeping three captures
+	// means a repeat within one session still leaves the first occurrence on
+	// disk.
 	renderForensicsDumpKeep = 3
 
 	// renderForensicsBreadcrumbMaxBytes caps the breadcrumb log. Records are
