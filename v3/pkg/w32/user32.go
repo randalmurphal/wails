@@ -757,6 +757,16 @@ func InvalidateRect(hwnd HWND, rect *RECT, erase bool) bool {
 	return ret != 0
 }
 
+// TryGetClientRect is GetClientRect for callers that must not panic: it
+// reports false instead when the call fails.
+func TryGetClientRect(hwnd HWND) (RECT, bool) {
+	var rect RECT
+	ret, _, _ := procGetClientRect.Call(
+		uintptr(hwnd),
+		uintptr(unsafe.Pointer(&rect)))
+	return rect, ret != 0
+}
+
 func GetClientRect(hwnd HWND) *RECT {
 	var rect RECT
 	ret, _, _ := procGetClientRect.Call(

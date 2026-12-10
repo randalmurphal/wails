@@ -164,6 +164,12 @@ type renderRecoveryState struct {
 	lastPongSerial uint64
 	lastPongAt     time.Time
 
+	// lastPingAt is when the most recent ping was dispatched; zero until the
+	// first one. Diagnostic only: it goes into the hang snapshot so that a
+	// reader can tell "pings went out and were not answered" from "pings
+	// stopped going out".
+	lastPingAt time.Time
+
 	// nonPongStreak counts consecutive ExecuteScript completions that were
 	// not pongs — a failure HRESULT, or an S_OK whose result is not the
 	// serial that was sent. Reset by any real pong and by any full deadline
@@ -206,6 +212,82 @@ type renderRecoveryState struct {
 	// controller or when recovery gives up / stops. It drives the host's GDI
 	// "rebuilding" indicator while no WebView2 child HWND covers the window.
 	rebuildInFlight bool
+
+	// indicatorPainted records whether the "rebuilding" indicator has been
+	// painted since the current rebuild attempt started. Diagnostic only.
+	indicatorPainted bool
+
+	// milestones gates the recovery milestone log lines to one each per
+	// episode. Diagnostic only.
+	milestones renderMilestoneLog
+}
+
+// renderMilestone is one recovery step worth an INFO line. Each is logged at
+// most once per episode, so a misbehaving callback cannot flood the log.
+type renderMilestone uint8
+
+const (
+	renderMilestoneNavigate renderMilestone = 1 << iota
+	renderMilestoneNavigationStarting
+	renderMilestoneProbeDispatched
+	renderMilestoneProbeCompleted
+)
+
+// renderMilestoneLog remembers which milestones were already logged for the
+// most recent episode.
+type renderMilestoneLog struct {
+	episode uint64
+	logged  renderMilestone
+}
+
+// claim reports whether milestone should be logged for episode: true the
+// first time for each episode, false afterwards, and always false for
+// episode 0 (no episode was ever opened) and for an episode older than the
+// latest one claimed.
+func (l *renderMilestoneLog) claim(episode uint64, milestone renderMilestone) bool {
+	if episode == 0 || episode < l.episode {
+		// A late callback from an earlier episode must not reset the record
+		// of the current one.
+		return false
+	}
+	if episode != l.episode {
+		l.episode = episode
+		l.logged = 0
+	}
+	if l.logged&milestone != 0 {
+		return false
+	}
+	l.logged |= milestone
+	return true
+}
+
+// snapshot fills the watchdog half of the hang snapshot. The host adds the
+// window and WebView2 halves.
+func (r *renderRecoveryState) snapshot(now time.Time) renderHangState {
+	state := renderHangState{
+		PingSerial:        r.pingSerial,
+		LastPongSerial:    r.lastPongSerial,
+		LastPongAgeMs:     now.Sub(r.lastPongAt).Milliseconds(),
+		LastPingSentAgeMs: -1,
+		NonPongStreak:     r.nonPongStreak,
+		StandDownReason:   r.standDownReason,
+		HostSuspended:     r.suspended,
+		RebuildInFlight:   r.rebuildInFlight,
+	}
+	if !r.lastPingAt.IsZero() {
+		state.LastPingSentAgeMs = now.Sub(r.lastPingAt).Milliseconds()
+	}
+	return state
+}
+
+// indicatorPaintedNow records that the rebuilding indicator was painted, and
+// reports whether this was the first paint of the current rebuild attempt.
+func (r *renderRecoveryState) indicatorPaintedNow() bool {
+	if r.indicatorPainted {
+		return false
+	}
+	r.indicatorPainted = true
+	return true
 }
 
 // start brings the watchdog up. Reports false if it was already running, in
@@ -484,8 +566,9 @@ func (r *renderRecoveryState) nextPingSerial() uint64 {
 // pingDispatched records that the ping carrying serial reached the browser. A
 // ping that was never dispatched must not count against the hang deadline —
 // no completion can arrive for it.
-func (r *renderRecoveryState) pingDispatched(serial uint64) {
+func (r *renderRecoveryState) pingDispatched(serial uint64, now time.Time) {
 	r.pingSerial = serial
+	r.lastPingAt = now
 }
 
 // renderPingScript is the constant JavaScript expression evaluated by each
@@ -581,13 +664,15 @@ func (r *renderRecoveryState) expectRecoveryNavigation() {
 
 // navigationStarted tracks the latest NavigationId started during an active
 // recovery re-navigation or a post-rebuild boot navigation so earlier or
-// superseded navigations cannot trigger or satisfy recovery.
-func (r *renderRecoveryState) navigationStarted(navID uint64) {
+// superseded navigations cannot trigger or satisfy recovery. Reports whether
+// the navigation belongs to an open recovery episode, which the host logs.
+func (r *renderRecoveryState) navigationStarted(navID uint64) bool {
 	if navID == 0 || !((r.active && r.awaitingRecoveryNav) || r.rebuildInFlight) {
-		return
+		return false
 	}
 	r.recoveryNavID = navID
 	r.recoveryNavFailed = false
+	return r.active
 }
 
 // hasFailedRebuildNavigation reports whether the replacement controller's
@@ -675,6 +760,7 @@ func (r *renderRecoveryState) navigationCommitted(now time.Time) bool {
 func (r *renderRecoveryState) rebuildStarted() bool {
 	r.recoveryNavID = 0
 	r.recoveryNavFailed = false
+	r.indicatorPainted = false
 	if r.rebuildInFlight {
 		return false
 	}

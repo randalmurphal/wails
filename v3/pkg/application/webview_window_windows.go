@@ -2987,7 +2987,11 @@ func (w *windowsWebviewWindow) navigationStarting(
 	w.setNonClientHitTestRegions(nil)
 	if args != nil {
 		if navID, err := args.GetNavigationId(); err == nil && navID != 0 {
-			w.renderRecovery.navigationStarted(navID)
+			r := &w.renderRecovery
+			if r.navigationStarted(navID) && r.milestones.claim(r.episode, renderMilestoneNavigationStarting) {
+				globalApplication.info("webview2: render recovery navigation started",
+					"window", w.parent.id, "episode", r.episode, "navigationId", navID)
+			}
 		}
 	}
 }
@@ -3747,6 +3751,10 @@ func (w *windowsWebviewWindow) rebuildWebViewWithReason(reason string) {
 		// silently falls back to windowed hosting, so a WebView2CompositionHosting
 		// window would come back with the wrong hosting mode.
 		w.requestCancellation.close()
+		// Diagnostic only: note the old browser process before Close, so the
+		// log can say whether it had exited by the time the replacement
+		// environment was requested on the same user data folder.
+		oldBrowser := watchOldBrowserProcess(w.chromium)
 		if w.chromium != nil {
 			w.chromium.Close()
 		}
@@ -3754,7 +3762,18 @@ func (w *windowsWebviewWindow) rebuildWebViewWithReason(reason string) {
 		// client area and the GDI rebuilding indicator is visible.
 		w.repaintRenderRecoveryIndicator()
 		w.chromium = w.newChromium()
-		if w.setupChromium(true) {
+		oldBrowser.log(w, "new environment requested")
+		attemptStarted := time.Now()
+		ready := w.setupChromium(true)
+		oldBrowser.log(w, "controller setup returned")
+		oldBrowser.close()
+		globalApplication.info("webview2: controller rebuild attempt finished",
+			"window", w.parent.id,
+			"lastEpisode", w.renderRecovery.episode,
+			"ready", ready,
+			"indicatorPainted", w.renderRecovery.indicatorPainted,
+			"elapsedMs", time.Since(attemptStarted).Milliseconds())
+		if ready {
 			return
 		}
 		if w.isWindowTearingDown() {

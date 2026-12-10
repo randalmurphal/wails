@@ -2,9 +2,12 @@ package application
 
 import (
 	"encoding/json"
+	"errors"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -128,29 +131,40 @@ func TestRenderForensicsCloseCapture(t *testing.T) {
 
 func TestRenderDumpTargets(t *testing.T) {
 	processes := []renderForensicsProcess{
-		{PID: 100, Kind: "browser"},
-		{PID: 200, Kind: "renderer", Renderer: true},
-		{PID: 300, Kind: "gpu"},
-		{PID: 400, Kind: "renderer", Renderer: true},
+		{PID: 100, Kind: "browser", Role: renderProcessBrowser},
+		{PID: 200, Kind: "renderer", Role: renderProcessRenderer},
+		{PID: 300, Kind: "gpu", Role: renderProcessGPU},
+		{PID: 400, Kind: "renderer", Role: renderProcessRenderer},
 		{PID: 500, Kind: "utility"},
 	}
-	targets := renderDumpTargets(processes)
-	if len(targets) != 2 || targets[0].PID != 200 || targets[1].PID != 400 {
-		t.Fatalf("renderDumpTargets = %+v, want the two renderer pids", targets)
+	pids := func(targets []renderForensicsProcess) string {
+		return renderPIDList(targets)
 	}
-	if got := renderDumpTargets(nil); got != nil {
-		t.Fatalf("renderDumpTargets(nil) = %+v, want nil", got)
+	// Renderers first, then the browser, then the GPU; utility left out. The
+	// controller-reported browser id is not added when enumeration already
+	// listed a browser.
+	if got, want := pids(renderDumpTargets(processes, 100)), "200 400 100 300"; got != want {
+		t.Fatalf("renderDumpTargets = %q, want %q", got, want)
 	}
-	if got := renderDumpTargets([]renderForensicsProcess{{PID: 1, Kind: "browser"}}); got != nil {
-		t.Fatalf("renderDumpTargets with no renderer = %+v, want nil", got)
+	if got := renderDumpTargets(nil, 0); got != nil {
+		t.Fatalf("renderDumpTargets(nil, 0) = %+v, want nil", got)
+	}
+	// Enumeration unavailable: the controller-reported browser id is still
+	// dumped, under the browser kind.
+	fallback := renderDumpTargets(nil, 77)
+	if len(fallback) != 1 || fallback[0].PID != 77 || fallback[0].Kind != "browser" || fallback[0].Role != renderProcessBrowser {
+		t.Fatalf("renderDumpTargets(nil, 77) = %+v, want the browser fallback", fallback)
+	}
+	if got := renderDumpTargets([]renderForensicsProcess{{PID: 1, Kind: "utility"}}, 0); got != nil {
+		t.Fatalf("renderDumpTargets with only a utility process = %+v, want nil", got)
 	}
 }
 
 func TestRenderProcessSummary(t *testing.T) {
 	processes := []renderForensicsProcess{
-		{PID: 100, Kind: "browser"},
-		{PID: 200, Kind: "renderer", Renderer: true},
-		{PID: 300, Kind: "gpu"},
+		{PID: 100, Kind: "browser", Role: renderProcessBrowser},
+		{PID: 200, Kind: "renderer", Role: renderProcessRenderer},
+		{PID: 300, Kind: "gpu", Role: renderProcessGPU},
 	}
 	if got, want := renderProcessSummary(processes), "browser:100 renderer:200 gpu:300"; got != want {
 		t.Fatalf("renderProcessSummary = %q, want %q", got, want)
@@ -168,8 +182,8 @@ func TestRenderProcessSummary(t *testing.T) {
 
 func TestRenderDumpFileNameAndRecognition(t *testing.T) {
 	stamp := time.Date(2026, 8, 18, 17, 4, 5, 123000000, time.UTC)
-	name := renderDumpFileName(stamp, 4242)
-	if want := "renderer-hang-20260818T170405.123Z-pid4242.dmp"; name != want {
+	name := renderDumpFileName(stamp, "browser", 4242)
+	if want := "renderer-hang-20260818T170405.123Z-browser-pid4242.dmp"; name != want {
 		t.Fatalf("renderDumpFileName = %q, want %q", name, want)
 	}
 	if !isRenderDumpFile(name) {
@@ -189,7 +203,7 @@ func TestRenderDumpFileNameAndRecognition(t *testing.T) {
 	}
 	// A local-zone timestamp must still produce a UTC name.
 	local := stamp.In(time.FixedZone("UTC+5", 5*3600))
-	if got := renderDumpFileName(local, 4242); got != name {
+	if got := renderDumpFileName(local, "browser", 4242); got != name {
 		t.Fatalf("renderDumpFileName is not UTC-normalised: %q vs %q", got, name)
 	}
 }
@@ -263,6 +277,46 @@ func TestRenderDumpsToEvict(t *testing.T) {
 		{
 			name: "empty directory",
 			keep: 3,
+		},
+		{
+			// One capture writes several dumps. Counting files would let the
+			// newest capture's three dumps evict the whole previous capture.
+			name: "retention counts captures, not files",
+			files: []renderDumpFile{
+				{Name: "renderer-hang-20260818T120100.000Z-renderer-pid2.dmp", ModTime: at(1)},
+				{Name: "renderer-hang-20260818T120100.000Z-browser-pid1.dmp", ModTime: at(1)},
+				{Name: "renderer-hang-20260818T120100.000Z-gpu-pid3.dmp", ModTime: at(1)},
+				{Name: "renderer-hang-20260818T120200.000Z-renderer-pid5.dmp", ModTime: at(2)},
+				{Name: "renderer-hang-20260818T120200.000Z-browser-pid4.dmp", ModTime: at(2)},
+				{Name: "renderer-hang-20260818T120200.000Z-gpu-pid6.dmp", ModTime: at(2)},
+			},
+			keep: 2,
+		},
+		{
+			name: "the oldest capture goes whole, including an older-format name",
+			files: []renderDumpFile{
+				{Name: "renderer-hang-20260818T120300.000Z-browser-pid7.dmp", ModTime: at(3)},
+				{Name: "renderer-hang-20260818T120100.000Z-pid2.dmp", ModTime: at(1)},
+				{Name: "renderer-hang-20260818T120200.000Z-renderer-pid5.dmp", ModTime: at(2)},
+				{Name: "renderer-hang-20260818T120200.000Z-browser-pid4-2.dmp", ModTime: at(2)},
+				{Name: "renderer-hang-20260818T120100.000Z-gpu-pid3.dmp", ModTime: at(1)},
+			},
+			keep: 2,
+			want: []string{
+				"renderer-hang-20260818T120100.000Z-gpu-pid3.dmp",
+				"renderer-hang-20260818T120100.000Z-pid2.dmp",
+			},
+		},
+		{
+			// A capture whose last dump landed late is as new as that dump.
+			name: "a capture's age is its newest file",
+			files: []renderDumpFile{
+				{Name: "renderer-hang-20260818T120100.000Z-renderer-pid2.dmp", ModTime: at(1)},
+				{Name: "renderer-hang-20260818T120100.000Z-browser-pid1.dmp", ModTime: at(9)},
+				{Name: "renderer-hang-20260818T120200.000Z-renderer-pid5.dmp", ModTime: at(2)},
+			},
+			keep: 1,
+			want: []string{"renderer-hang-20260818T120200.000Z-renderer-pid5.dmp"},
 		},
 	}
 
@@ -357,6 +411,15 @@ func TestRenderForensicsLine(t *testing.T) {
 		BrowserPID:     1234,
 		Processes:      "browser:1234 renderer:5678",
 		DumpTargets:    "5678",
+		renderHangState: &renderHangState{
+			PingSerial:        9,
+			LastPongSerial:    6,
+			LastPingSentAgeMs: -1,
+			WindowStyle:       "0x16cf0000",
+			WebviewSuspended:  "false",
+			MemoryTargetLevel: "hr=0x80004002",
+			ControllerVisible: "unavailable",
+		},
 	}
 	line, err := renderForensicsLine(record)
 	if err != nil {
@@ -376,16 +439,66 @@ func TestRenderForensicsLine(t *testing.T) {
 			t.Fatalf("breadcrumb field %q is nested; the schema must stay flat", key)
 		}
 	}
-	for _, key := range []string{"ts", "event", "episode", "window", "reason", "runtimeVersion", "browserPid", "processes", "dumpTargets"} {
+	for _, key := range []string{"ts", "event", "episode", "window", "reason", "runtimeVersion", "browserPid", "processes", "dumpTargets",
+		"pingSerial", "lastPongSerial", "lastPongAgeMs", "lastPingSentAgeMs", "nonPongStreak", "hostSuspended",
+		"rebuildInFlight", "recoveryPending", "attempts", "windowStyle", "minimized", "maximized", "visible",
+		"focused", "clientWidth", "clientHeight", "webviewSuspended", "memoryTargetLevel", "controllerVisible"} {
 		if _, ok := decoded[key]; !ok {
 			t.Fatalf("breadcrumb is missing %q: %s", key, line)
 		}
 	}
 	// Fields belonging to other event shapes must not appear.
-	for _, key := range []string{"pid", "path", "result", "bytes", "outcome", "durationMs", "error"} {
+	for _, key := range []string{"pid", "file", "result", "bytes", "outcome", "durationMs", "error"} {
 		if _, ok := decoded[key]; ok {
 			t.Fatalf("hang breadcrumb carries %q, which belongs to another event: %s", key, line)
 		}
+	}
+
+	// Without a snapshot (every event but the hang) none of its fields appear.
+	dumpLine, err := renderForensicsLine(renderForensicsRecord{Event: renderForensicsEventDump, PID: 5678, File: "x.dmp"})
+	if err != nil {
+		t.Fatalf("renderForensicsLine: %v", err)
+	}
+	var dump map[string]any
+	if err := json.Unmarshal(dumpLine, &dump); err != nil {
+		t.Fatalf("dump line is not valid JSON: %v", err)
+	}
+	for _, key := range []string{"pingSerial", "windowStyle", "attempts", "webviewSuspended"} {
+		if _, ok := dump[key]; ok {
+			t.Fatalf("dump breadcrumb carries snapshot field %q: %s", key, dumpLine)
+		}
+	}
+}
+
+func TestRenderErrorCodeAndProbeResult(t *testing.T) {
+	if got := renderErrorCode(nil); got != "" {
+		t.Fatalf("renderErrorCode(nil) = %q, want empty", got)
+	}
+	// An HRESULT survives wrapping and is rendered as a number.
+	wrapped := fmt.Errorf("OpenProcess(1): %w", syscall.Errno(0x80070005))
+	if got, want := renderErrorCode(wrapped), "0x80070005"; got != want {
+		t.Fatalf("renderErrorCode(HRESULT) = %q, want %q", got, want)
+	}
+	// Anything else is reduced to a fixed word: an os error carries a path,
+	// and the text of an error must never reach the record.
+	pathErr := errors.New("open C:\\some\\dir\\file.dmp: denied")
+	if got := renderErrorCode(pathErr); got != "unavailable" {
+		t.Fatalf("renderErrorCode(text error) = %q, want unavailable", got)
+	}
+	if got := renderResultCode(nil); got != "ok" {
+		t.Fatalf("renderResultCode(nil) = %q, want ok", got)
+	}
+	if got, want := renderResultCode(syscall.Errno(0x80004004)), "0x80004004"; got != want {
+		t.Fatalf("renderResultCode(HRESULT) = %q, want %q", got, want)
+	}
+	if got := renderProbeResult("true", nil); got != "true" {
+		t.Fatalf("renderProbeResult(ok) = %q, want the value", got)
+	}
+	if got, want := renderProbeResult("ignored", syscall.Errno(0x8007139f)), "hr=0x8007139f"; got != want {
+		t.Fatalf("renderProbeResult(HRESULT) = %q, want %q", got, want)
+	}
+	if got := renderProbeResult("ignored", errors.New("webview not ready")); got != "unavailable" {
+		t.Fatalf("renderProbeResult(not ready) = %q, want unavailable", got)
 	}
 }
 
@@ -422,7 +535,7 @@ func TestCreateUniqueRenderDumpFileNeverTruncatesOnCollision(t *testing.T) {
 		wg.Add(1)
 		go func(idx int) {
 			defer wg.Done()
-			f, path, err := createUniqueRenderDumpFile(dir, stamp, 4242)
+			f, path, err := createUniqueRenderDumpFile(dir, stamp, "renderer", 4242)
 			if err != nil {
 				errs[idx] = err
 				return

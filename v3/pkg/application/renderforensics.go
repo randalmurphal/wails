@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -37,12 +38,13 @@ const (
 	// support engineer can grep it.
 	renderForensicsBreadcrumbFile = "render-hang-breadcrumbs.jsonl"
 
-	// renderForensicsDumpKeep is how many .dmp files are retained. Dumps of
-	// this shape (thread stacks, no full memory) run tens of megabytes each,
-	// and the point of the archive is the most recent incidents; keeping
-	// three means a repeat within one session still leaves the first
-	// occurrence on disk.
-	renderForensicsDumpKeep = 3
+	// renderForensicsEpisodeKeep is how many hang captures keep their dumps.
+	// One capture writes several files (renderer, browser, GPU), so retention
+	// counts captures, not files: counting files would let one capture evict
+	// the previous one. Dumps of this shape (thread stacks, no full memory)
+	// run tens of megabytes each; keeping three captures means a repeat
+	// within one session still leaves the first occurrence on disk.
+	renderForensicsEpisodeKeep = 3
 
 	// renderForensicsBreadcrumbMaxBytes caps the breadcrumb log. Records are
 	// a few hundred bytes, so this is thousands of episodes — far more than
@@ -69,14 +71,23 @@ const (
 	renderForensicsEventEpisodeEnded = "episode-closed"
 )
 
+// renderProcessRole is what the dump decision reads, so that the decision
+// does not depend on how the COM enum happens to render itself.
+type renderProcessRole uint8
+
+const (
+	renderProcessOther renderProcessRole = iota
+	renderProcessBrowser
+	renderProcessRenderer
+	renderProcessGPU
+)
+
 // renderForensicsProcess is one WebView2 process as the breadcrumb sees it.
-// Kind is the display spelling; Renderer is what the dump decision reads, so
-// that the decision does not depend on how the COM enum happens to render
-// itself.
+// Kind is the display spelling, and also the kind part of a dump file name.
 type renderForensicsProcess struct {
-	PID      uint32
-	Kind     string
-	Renderer bool
+	PID  uint32
+	Kind string
+	Role renderProcessRole
 }
 
 // renderForensicsRecord is the one and only breadcrumb schema. Every event
@@ -95,10 +106,15 @@ type renderForensicsRecord struct {
 	Processes      string `json:"processes,omitempty"`
 	DumpTargets    string `json:"dumpTargets,omitempty"`
 
-	// Dump-attempt fields.
+	// The main-thread snapshot taken when the hang was declared. Embedded so
+	// its fields stay at the top level of the one flat schema; nil on every
+	// other event, which leaves them out.
+	*renderHangState
+
+	// Dump-attempt fields. File is the bare file name, never a path.
 	PID    uint32 `json:"pid,omitempty"`
 	Kind   string `json:"kind,omitempty"`
-	Path   string `json:"path,omitempty"`
+	File   string `json:"file,omitempty"`
 	Result string `json:"result,omitempty"`
 	Bytes  int64  `json:"bytes,omitempty"`
 
@@ -109,6 +125,78 @@ type renderForensicsRecord struct {
 	// Set on any record describing something that did not work — a failed
 	// enumeration, a refused OpenProcess, a dump that never landed.
 	Error string `json:"error,omitempty"`
+}
+
+// renderHangState is the host's view of the window at the moment a hang is
+// declared. It answers "what did the host believe, and what did the window
+// and WebView2 report" without the dump having to. Every field is a number,
+// a flag, or a fixed string from this package: nothing here may carry page
+// content, a URL, a title or a path.
+type renderHangState struct {
+	// Watchdog counters and flags.
+	PingSerial        uint64 `json:"pingSerial"`
+	LastPongSerial    uint64 `json:"lastPongSerial"`
+	LastPongAgeMs     int64  `json:"lastPongAgeMs"`
+	LastPingSentAgeMs int64  `json:"lastPingSentAgeMs"` // -1 when no ping was ever dispatched
+	NonPongStreak     int    `json:"nonPongStreak"`
+	StandDownReason   string `json:"standDownReason,omitempty"`
+	HostSuspended     bool   `json:"hostSuspended"`
+	RebuildInFlight   bool   `json:"rebuildInFlight"`
+	RecoveryPending   bool   `json:"recoveryPending"`
+	Attempts          int    `json:"attempts"`
+
+	// Host window, read with plain user32 calls.
+	WindowStyle  string `json:"windowStyle"`
+	Minimized    bool   `json:"minimized"`
+	Maximized    bool   `json:"maximized"`
+	Visible      bool   `json:"visible"`
+	Focused      bool   `json:"focused"`
+	ClientWidth  int32  `json:"clientWidth"`
+	ClientHeight int32  `json:"clientHeight"`
+
+	// WebView2 getters, each rendered by renderProbeResult: the value, or
+	// the HRESULT the getter failed with.
+	WebviewSuspended  string `json:"webviewSuspended"`
+	MemoryTargetLevel string `json:"memoryTargetLevel"`
+	ControllerVisible string `json:"controllerVisible"`
+}
+
+// renderErrorCode reduces an error to something safe to record: the HRESULT
+// or Win32 error number when there is one, and a fixed word otherwise. Error
+// strings are never recorded, because an os error carries the path it was
+// about.
+func renderErrorCode(err error) string {
+	if err == nil {
+		return ""
+	}
+	var errno syscall.Errno
+	if errors.As(err, &errno) {
+		return fmt.Sprintf("0x%08x", uint32(errno))
+	}
+	return "unavailable"
+}
+
+// renderResultCode renders the outcome of a call for a log line: "ok", the
+// HRESULT, or "unavailable".
+func renderResultCode(err error) string {
+	if err == nil {
+		return "ok"
+	}
+	return renderErrorCode(err)
+}
+
+// renderProbeResult renders one WebView2 getter for the hang snapshot: the
+// value when the getter succeeded, "hr=0x..." when it failed with an HRESULT,
+// and "unavailable" when it could not be called (old runtime, no controller).
+func renderProbeResult(value string, err error) string {
+	if err == nil {
+		return value
+	}
+	code := renderErrorCode(err)
+	if code == "unavailable" {
+		return code
+	}
+	return "hr=" + code
 }
 
 // Result values for dump records.
@@ -176,18 +264,35 @@ func (s *renderForensicsState) closeCapture(episode uint64, now time.Time) (time
 	return elapsed, true
 }
 
-// renderDumpTargets picks the processes worth a minidump. Renderer-kind only:
-// the browser process is alive and responsive by definition (it is what
-// reported the hang), and the GPU and utility processes are not where a
-// wedged main thread is.
-func renderDumpTargets(processes []renderForensicsProcess) []renderForensicsProcess {
-	var targets []renderForensicsProcess
+// renderDumpTargets picks the processes worth a minidump: every renderer,
+// then the browser process, then the GPU process. A watchdog hang means a
+// script request went unanswered, and the party that failed to answer can be
+// the renderer, the browser process that relays the request, or the GPU
+// process either of them is waiting on. Utility and helper processes are left
+// out. Renderers go first because they are the dumps this capture has always
+// taken.
+//
+// browserPID is the id the controller reported. It is added as the browser
+// target when the enumeration did not list a browser process (an old runtime
+// without process enumeration, or an enumeration that failed), so the
+// browser process is dumped whenever its id is known.
+func renderDumpTargets(processes []renderForensicsProcess, browserPID uint32) []renderForensicsProcess {
+	var renderers, browsers, gpus []renderForensicsProcess
 	for _, process := range processes {
-		if process.Renderer {
-			targets = append(targets, process)
+		switch process.Role {
+		case renderProcessRenderer:
+			renderers = append(renderers, process)
+		case renderProcessBrowser:
+			browsers = append(browsers, process)
+		case renderProcessGPU:
+			gpus = append(gpus, process)
 		}
 	}
-	return targets
+	if len(browsers) == 0 && browserPID != 0 {
+		browsers = append(browsers, renderForensicsProcess{PID: browserPID, Kind: "browser", Role: renderProcessBrowser})
+	}
+	targets := append(renderers, browsers...)
+	return append(targets, gpus...)
 }
 
 // renderProcessSummary renders the full process list for the breadcrumb, in
@@ -216,13 +321,16 @@ func renderPIDList(processes []renderForensicsProcess) string {
 	return strings.Join(parts, " ")
 }
 
-// renderDumpFileName is the name one dump gets. The stamp is UTC and sorts
-// lexicographically, so the directory listing is chronological even before
-// retention looks at mtimes.
-func renderDumpFileName(now time.Time, pid uint32) string {
-	return fmt.Sprintf("%s%s-pid%d%s",
+// renderDumpFileName is the name one dump gets:
+// renderer-hang-<stamp>-<kind>-pid<pid>.dmp. The stamp is the moment the
+// capture started, shared by every dump of that capture, so it is also what
+// retention groups by. It is UTC and sorts lexicographically, so the
+// directory listing is chronological even before retention looks at mtimes.
+func renderDumpFileName(now time.Time, kind string, pid uint32) string {
+	return fmt.Sprintf("%s%s-%s-pid%d%s",
 		renderForensicsDumpPrefix,
 		now.UTC().Format("20060102T150405.000Z"),
+		kind,
 		pid,
 		renderForensicsDumpSuffix)
 }
@@ -230,8 +338,8 @@ func renderDumpFileName(now time.Time, pid uint32) string {
 // createUniqueRenderDumpFile creates an exclusive minidump file under dir
 // without ever truncating an existing dump. Same-millisecond collisions for
 // the same PID receive a monotonic numeric suffix (-2, -3, ...).
-func createUniqueRenderDumpFile(dir string, now time.Time, pid uint32) (*os.File, string, error) {
-	base := renderDumpFileName(now, pid)
+func createUniqueRenderDumpFile(dir string, now time.Time, kind string, pid uint32) (*os.File, string, error) {
+	base := renderDumpFileName(now, kind, pid)
 	stem := strings.TrimSuffix(base, renderForensicsDumpSuffix)
 	for attempt := 1; attempt <= 100; attempt++ {
 		name := base
@@ -298,28 +406,59 @@ type renderDumpFile struct {
 	ModTime time.Time
 }
 
-// renderDumpsToEvict names the dumps to delete so that at most keep remain,
-// oldest first. Ties on mtime break on name, which is stamped, so the result
-// is deterministic even on a filesystem with coarse timestamps. The input is
+// renderDumpCaptureKey names the capture a dump file belongs to: the stamp
+// right after the prefix. Every dump one capture writes shares that stamp,
+// and older names (renderer-hang-<stamp>-pid<pid>.dmp) carry it in the same
+// place. A name without the prefix is its own capture.
+func renderDumpCaptureKey(name string) string {
+	rest := strings.TrimPrefix(name, renderForensicsDumpPrefix)
+	key, _, _ := strings.Cut(rest, "-")
+	return key
+}
+
+// renderDumpsToEvict names the dumps to delete so that the newest keep
+// captures remain, each with all of its files. A capture's age is its newest
+// file's mtime; ties break on the capture key, which is stamped, so the
+// result is deterministic even on a filesystem with coarse timestamps. Files
+// are returned oldest capture first, by name within a capture. The input is
 // not mutated.
 func renderDumpsToEvict(files []renderDumpFile, keep int) []string {
 	if keep < 0 {
 		keep = 0
 	}
-	if len(files) <= keep {
+	type capture struct {
+		key    string
+		newest time.Time
+		names  []string
+	}
+	byKey := make(map[string]*capture)
+	var captures []*capture
+	for _, file := range files {
+		key := renderDumpCaptureKey(file.Name)
+		c, ok := byKey[key]
+		if !ok {
+			c = &capture{key: key, newest: file.ModTime}
+			byKey[key] = c
+			captures = append(captures, c)
+		}
+		if file.ModTime.After(c.newest) {
+			c.newest = file.ModTime
+		}
+		c.names = append(c.names, file.Name)
+	}
+	if len(captures) <= keep {
 		return nil
 	}
-	ordered := make([]renderDumpFile, len(files))
-	copy(ordered, files)
-	sort.Slice(ordered, func(a, b int) bool {
-		if ordered[a].ModTime.Equal(ordered[b].ModTime) {
-			return ordered[a].Name < ordered[b].Name
+	sort.Slice(captures, func(a, b int) bool {
+		if captures[a].newest.Equal(captures[b].newest) {
+			return captures[a].key < captures[b].key
 		}
-		return ordered[a].ModTime.Before(ordered[b].ModTime)
+		return captures[a].newest.Before(captures[b].newest)
 	})
-	evict := make([]string, 0, len(ordered)-keep)
-	for _, file := range ordered[:len(ordered)-keep] {
-		evict = append(evict, file.Name)
+	var evict []string
+	for _, c := range captures[:len(captures)-keep] {
+		sort.Strings(c.names)
+		evict = append(evict, c.names...)
 	}
 	return evict
 }

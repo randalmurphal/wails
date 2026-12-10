@@ -338,16 +338,23 @@ type WindowsOptions struct {
 	// controller and reaps the WebView2 process tree along with the wedged
 	// renderer. Two artifacts land in the directory:
 	//
-	//   - renderer-hang-<utc>-pid<pid>.dmp: a minidump of each renderer
-	//     process, carrying thread stacks and module lists (not full memory).
-	//     At most 3 are retained; the oldest are deleted as new ones land.
+	//   - renderer-hang-<utc>-<kind>-pid<pid>.dmp: a minidump of each
+	//     renderer process, the browser process and the GPU process
+	//     (<kind> is renderer, browser or gpu), carrying thread stacks and
+	//     module lists (not full memory). All dumps of one hang share the
+	//     same <utc> stamp. The dumps of the 3 most recent hangs are
+	//     retained; older hangs' dumps are deleted as new ones land.
 	//   - render-hang-breadcrumbs.jsonl: an append-only flat-JSON log of the
-	//     hang, the dump attempts and the episode's outcome. Capped at 256KB,
-	//     oldest records dropped first.
+	//     hang (with a snapshot of the watchdog, window and WebView2 state),
+	//     the dump attempts and the episode's outcome. It holds numbers,
+	//     flags and file names only. Capped at 256KB, oldest records dropped
+	//     first.
 	//
-	// Capture runs on a background goroutine and cannot delay or alter
-	// recovery. Requires WebView2 Runtime 99.0.1150.38 or later for process
-	// enumeration (ICoreWebView2Environment8). Windows only.
+	// Capture runs on a background goroutine and changes no recovery
+	// decision; writing a dump can briefly pause the process being dumped.
+	// Requires WebView2 Runtime 99.0.1150.38 or later for process
+	// enumeration (ICoreWebView2Environment8); without it, only the browser
+	// process is dumped. Windows only.
 	RenderForensicsDir string
 }
 
