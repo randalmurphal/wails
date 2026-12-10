@@ -748,7 +748,14 @@ func TestLiveRenderHangRebuild(t *testing.T) {
 	want(deadline, "browserPid", strconv.FormatUint(uint64(oldBrowser), 10))
 	notRecovered := only(logNotRecovered)
 	want(notRecovered, "navigationStarted", "true")
-	t.Logf("TERMINATED %s after the re-navigation was requested", deadline.at.Sub(requested.at).Round(time.Millisecond))
+	// The deadline is armed just before the capture and the re-navigation
+	// request, and reports after the exit wait.
+	terminatedAfter := deadline.at.Sub(requested.at)
+	t.Logf("TERMINATED %s after the re-navigation was requested", terminatedAfter.Round(time.Millisecond))
+	if low, high := renderRecoveryNavigateDeadline-500*time.Millisecond,
+		renderRecoveryNavigateDeadline+renderTerminationExitBound+time.Second; terminatedAfter < low || terminatedAfter > high {
+		t.Errorf("the deadline reported %s after the re-navigation was requested, want %s to %s", terminatedAfter, low, high)
+	}
 
 	want(only(logRebuilding), "reason", renderWatchdogRebuildReason)
 	attempt := only(logAttemptFinished)
@@ -1735,6 +1742,9 @@ func TestLiveRenderHangSameOrigin(t *testing.T) {
 				}
 				if reason := r.termination.standDownReasonAt(time.Now()); reason != "" {
 					t.Errorf("the replacement controller's watchdog is stood down: %q", reason)
+				}
+				if newBrowser := liveBrowserPID(t, w); newBrowser == oldBrowser {
+					t.Errorf("the replacement runs on the terminated browser's pid %d", oldBrowser)
 				}
 			} else if !c.l.main.pumpUntil(10*time.Second, func() bool { return !r.active && !r.rebuildInFlight }) {
 				t.Fatalf("the episode closed (%s) but recovery did not settle", reason)

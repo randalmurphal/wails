@@ -70,7 +70,7 @@ jobs:
         env:
           WAILS_RENDER_FORENSICS_ARTIFACTS: ${{ runner.temp }}\render-forensics
         run: |
-          go test -count=1 -v -timeout 5m -run '^(TestRenderHangCapture|TestRenderWatchdogRebuildBudget)' ./pkg/application
+          go test -count=1 -v -timeout 5m -run '^(TestRender|TestRecoveryProbe|TestEpisodeNavigated)' ./pkg/application
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           go test -count=1 -v -timeout 5m -run '^TestEmbedPump' ./internal/webview2/pkg/edge
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -93,7 +93,7 @@ jobs:
         env:
           WAILS_RENDER_FORENSICS_ARTIFACTS: ${{ runner.temp }}\render-forensics
         run: |
-          go test -count=1 -v -timeout 25m -tags webview2_recovery_test -run '^(TestLiveBrowserShortStall|TestLiveBrowserStallRecovery|TestLiveBrowserStallCap|TestLiveRenderHangSameOrigin)$' ./pkg/application
+          go test -count=1 -v -timeout 25m -tags webview2_recovery_test -run '^(TestLiveBrowserShortStall|TestLiveBrowserStallBeforeFirstNavigation|TestLiveBrowserStallRecovery|TestLiveBrowserStallCap|TestLiveRenderHangSameOrigin)$' ./pkg/application
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Live controller recovery with injected failures
         if: ${{ !cancelled() && steps.runtime.outcome == 'success' }}
