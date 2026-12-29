@@ -499,6 +499,9 @@ BOOL dispatchKeyEquivalent(NSEvent* event, NSWindow* window) {
     [super dealloc];
 }
 - (void) startDrag:(NSWindow*)window {
+    if (self.leftMouseEvent == nil) {
+        return;
+    }
     [window performWindowDragWithEvent:self.leftMouseEvent];
 }
 // Handle script messages from the external bridge

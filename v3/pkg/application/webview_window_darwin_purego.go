@@ -471,16 +471,19 @@ func (w *macosWebviewWindow) run() {
 
 		w.setTitle(options.Title)
 		w.setResizable(!options.DisableResize)
+		w.enableDevTools()
+		w.setContentProtection(options.ContentProtectionEnabled)
+		w.setBackgroundColour(options.BackgroundColour)
+		w.applyMacOptions(options)
+
+		// Apply size constraints after titlebar/toolbar configuration so AppKit
+		// does not adjust minSize/contentMinSize when attaching an NSToolbar.
 		if options.MinWidth != 0 || options.MinHeight != 0 {
 			w.setMinSize(options.MinWidth, options.MinHeight)
 		}
 		if options.MaxWidth != 0 || options.MaxHeight != 0 {
 			w.setMaxSize(options.MaxWidth, options.MaxHeight)
 		}
-		w.enableDevTools()
-		w.setContentProtection(options.ContentProtectionEnabled)
-		w.setBackgroundColour(options.BackgroundColour)
-		w.applyMacOptions(options)
 
 		switch options.StartState {
 		case WindowStateMaximised:
@@ -594,6 +597,9 @@ func (w *macosWebviewWindow) createWindow(options WebviewWindowOptions) {
 	const backingBuffered = 2
 	cornerSquare := options.Mac.CornerType == MacWindowCornerTypeSquare
 	styleMask := int(macWindowStyleMask(options.Frameless, cornerSquare, options.Mac.CornerRadius))
+	if !options.Frameless && options.Mac.TitleBar.FullSizeContent {
+		styleMask |= nsWindowStyleMaskFullSizeContentView
+	}
 	// A notch window is always a panel (cgo builds it only in the panel path).
 	isNotch := w.parent.notchWindow != nil
 	isPanel := options.Mac.WindowClass == MacWindowClassPanel || isNotch
@@ -1573,7 +1579,17 @@ func (w *macosWebviewWindow) startDrag() error {
 		// the JS bridge message arrives.
 		ev := takeLeftMouseDown(w.win())
 		if ev.isNil() {
-			ev = class("NSApplication").send("sharedApplication").send("currentEvent")
+			cur := class("NSApplication").send("sharedApplication").send("currentEvent")
+			if !cur.isNil() {
+				const (
+					nsEventTypeLeftMouseDown    = 1
+					nsEventTypeLeftMouseDragged = 6
+				)
+				evType := get[uint](cur, "type")
+				if evType == nsEventTypeLeftMouseDown || evType == nsEventTypeLeftMouseDragged {
+					ev = cur
+				}
+			}
 		}
 		if !ev.isNil() {
 			w.win().send("performWindowDragWithEvent:", ev)

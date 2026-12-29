@@ -592,6 +592,7 @@ func processMessage(windowID uint, message string, origin string, isMainFrame bo
 		windowId:   windowID,
 		message:    message,
 		originInfo: &OriginInfo{Origin: origin, IsMainFrame: isMainFrame},
+		childFrame: !isMainFrame,
 	}
 }
 

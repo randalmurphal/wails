@@ -65,9 +65,12 @@ static NSWindowStyleMask windowStyleMask(bool frameless, bool squareCorners, dou
 }
 
 static NSWindow<WailsWebviewWindow>* createNativeWindow(int width, int height, bool frameless,
-		bool squareCorners, double cornerRadius, bool isPanel, struct PanelPreferences panelPreferences,
+		bool fullSizeContent, bool squareCorners, double cornerRadius, bool isPanel, struct PanelPreferences panelPreferences,
 		bool isNotchWindow) {
 	NSWindowStyleMask styleMask = windowStyleMask(frameless, squareCorners, cornerRadius);
+	if (!frameless && fullSizeContent) {
+		styleMask |= NSWindowStyleMaskFullSizeContentView;
+	}
 	if (isPanel) {
 		if (panelPreferences.NonActivating) {
 			styleMask |= NSWindowStyleMaskNonactivatingPanel;
@@ -110,12 +113,12 @@ static NSWindow<WailsWebviewWindow>* createNativeWindow(int width, int height, b
 // Create a new Window or Panel. Everything after native class construction is
 // deliberately shared so the panel path receives every WKWebView/window option.
 void* windowNew(unsigned int id, int width, int height, bool fraudulentWebsiteWarningEnabled,
-		bool frameless, bool squareCorners, double cornerRadius, bool enableDragAndDrop,
+		bool frameless, bool fullSizeContent, bool squareCorners, double cornerRadius, bool enableDragAndDrop,
 		struct WebviewPreferences preferences, const char* applicationNameForUserAgent,
 		bool isPanel, struct PanelPreferences panelPreferences, bool isNotchWindow,
 		int notchContentWidth, int notchContentHeight, const char* notchScreenID) {
 	NSWindow<WailsWebviewWindow>* window = createNativeWindow(width, height, frameless,
-		squareCorners, cornerRadius, isPanel, panelPreferences, isNotchWindow);
+		fullSizeContent, squareCorners, cornerRadius, isPanel, panelPreferences, isNotchWindow);
 
 	// Note: collectionBehavior is set later via windowSetCollectionBehavior()
 	// to allow user configuration of Space and fullscreen behavior
@@ -426,6 +429,12 @@ void windowSetMinSize(void* nsWindow, int width, int height) {
 	[window setContentMinSize:contentSize];
 	NSSize size = { width, height };
 	[window setMinSize:size];
+}
+
+void windowGetFrameSize(void* nsWindow, int* width, int* height) {
+	NSSize size = [nativeWindow(nsWindow) frame].size;
+	*width = (int)size.width;
+	*height = (int)size.height;
 }
 
 // Set NSWindow max size
@@ -1495,6 +1504,60 @@ func (w *macosWebviewWindow) setSize(width, height int) {
 func (w *macosWebviewWindow) setMinSize(width, height int) {
 	C.windowSetMinSize(w.nsWindow, C.int(width), C.int(height))
 }
+
+func (w *macosWebviewWindow) frameSize() (int, int) {
+	var width, height C.int
+	C.windowGetFrameSize(w.nsWindow, &width, &height)
+	return int(width), int(height)
+}
+
+func (w *macosWebviewWindow) closeNative() {
+	if w.nsWindow != nil {
+		C.windowClose(w.nsWindow)
+		w.nsWindow = nil
+	}
+}
+
+func (w *macosWebviewWindow) createNative(options WebviewWindowOptions) {
+	macOptions := options.Mac
+	var appName *C.char
+	if s := macOptions.WebviewPreferences.ApplicationNameForUserAgent; s != "" {
+		appName = C.CString(s)
+		defer C.free(unsafe.Pointer(appName))
+	}
+	notchContentWidth, notchContentHeight, notchScreenID := w.notchConfiguration()
+	cNotchScreenID := C.CString(notchScreenID)
+	defer C.free(unsafe.Pointer(cNotchScreenID))
+	w.nsWindow = C.windowNew(C.uint(w.parent.id),
+		C.int(options.Width),
+		C.int(options.Height),
+		C.bool(macOptions.EnableFraudulentWebsiteWarnings),
+		C.bool(options.Frameless),
+		C.bool(macOptions.TitleBar.FullSizeContent),
+		C.bool(macOptions.CornerType == MacWindowCornerTypeSquare),
+		C.double(macOptions.CornerRadius),
+		C.bool(options.EnableFileDrop),
+		w.getWebviewPreferences(),
+		appName,
+		C.bool(macOptions.WindowClass == MacWindowClassPanel),
+		w.getPanelPreferences(),
+		C.bool(w.parent.notchWindow != nil),
+		C.int(notchContentWidth),
+		C.int(notchContentHeight),
+		cNotchScreenID,
+	)
+}
+
+func (w *macosWebviewWindow) applyTitleBarOptions(titleBarOptions MacTitleBar) {
+	C.windowSetTitleBarAppearsTransparent(w.nsWindow, C.bool(titleBarOptions.AppearsTransparent))
+	C.windowSetHideTitleBar(w.nsWindow, C.bool(titleBarOptions.Hide))
+	C.windowSetHideTitle(w.nsWindow, C.bool(titleBarOptions.HideTitle))
+	C.windowSetFullSizeContent(w.nsWindow, C.bool(titleBarOptions.FullSizeContent))
+	C.windowSetUseToolbar(w.nsWindow, C.bool(titleBarOptions.UseToolbar))
+	C.windowSetToolbarStyle(w.nsWindow, C.int(titleBarOptions.ToolbarStyle))
+	C.windowSetShowToolbarWhenFullscreen(w.nsWindow, C.bool(titleBarOptions.ShowToolbarWhenFullscreen))
+	C.windowSetHideToolbarSeparator(w.nsWindow, C.bool(titleBarOptions.HideToolbarSeparator))
+}
 func (w *macosWebviewWindow) setMaxSize(width, height int) {
 	C.windowSetMaxSize(w.nsWindow, C.int(width), C.int(height))
 }
@@ -1650,31 +1713,7 @@ func (w *macosWebviewWindow) run() {
 		options := w.parent.options
 		macOptions := options.Mac
 
-		var appName *C.char
-		if s := macOptions.WebviewPreferences.ApplicationNameForUserAgent; s != "" {
-			appName = C.CString(s)
-			defer C.free(unsafe.Pointer(appName))
-		}
-		notchContentWidth, notchContentHeight, notchScreenID := w.notchConfiguration()
-		cNotchScreenID := C.CString(notchScreenID)
-		defer C.free(unsafe.Pointer(cNotchScreenID))
-		w.nsWindow = C.windowNew(C.uint(w.parent.id),
-			C.int(options.Width),
-			C.int(options.Height),
-			C.bool(macOptions.EnableFraudulentWebsiteWarnings),
-			C.bool(options.Frameless),
-			C.bool(macOptions.CornerType == MacWindowCornerTypeSquare),
-			C.double(macOptions.CornerRadius),
-			C.bool(options.EnableFileDrop),
-			w.getWebviewPreferences(),
-			appName,
-			C.bool(macOptions.WindowClass == MacWindowClassPanel),
-			w.getPanelPreferences(),
-			C.bool(w.parent.notchWindow != nil),
-			C.int(notchContentWidth),
-			C.int(notchContentHeight),
-			cNotchScreenID,
-		)
+		w.createNative(options)
 		bodyShim := C.CString(darwinBodyFetchShimJS)
 		C.windowAddDocumentStartScript(w.nsWindow, bodyShim)
 		C.free(unsafe.Pointer(bodyShim))
@@ -1683,12 +1722,6 @@ func (w *macosWebviewWindow) run() {
 		}
 		w.setTitle(options.Title)
 		w.setResizable(!options.DisableResize)
-		if options.MinWidth != 0 || options.MinHeight != 0 {
-			w.setMinSize(options.MinWidth, options.MinHeight)
-		}
-		if options.MaxWidth != 0 || options.MaxHeight != 0 {
-			w.setMaxSize(options.MaxWidth, options.MaxHeight)
-		}
 		//w.setZoom(options.Zoom)
 		w.enableDevTools()
 
@@ -1731,14 +1764,7 @@ func (w *macosWebviewWindow) run() {
 
 		titleBarOptions := macOptions.TitleBar
 		if !w.parent.options.Frameless {
-			C.windowSetTitleBarAppearsTransparent(w.nsWindow, C.bool(titleBarOptions.AppearsTransparent))
-			C.windowSetHideTitleBar(w.nsWindow, C.bool(titleBarOptions.Hide))
-			C.windowSetHideTitle(w.nsWindow, C.bool(titleBarOptions.HideTitle))
-			C.windowSetFullSizeContent(w.nsWindow, C.bool(titleBarOptions.FullSizeContent))
-			C.windowSetUseToolbar(w.nsWindow, C.bool(titleBarOptions.UseToolbar))
-			C.windowSetToolbarStyle(w.nsWindow, C.int(titleBarOptions.ToolbarStyle))
-			C.windowSetShowToolbarWhenFullscreen(w.nsWindow, C.bool(titleBarOptions.ShowToolbarWhenFullscreen))
-			C.windowSetHideToolbarSeparator(w.nsWindow, C.bool(titleBarOptions.HideToolbarSeparator))
+			w.applyTitleBarOptions(titleBarOptions)
 		}
 
 		if macOptions.Appearance != "" {
@@ -1750,6 +1776,15 @@ func (w *macosWebviewWindow) run() {
 		if macOptions.InvisibleTitleBarHeight != 0 &&
 			(w.parent.options.Frameless || titleBarOptions.AppearsTransparent) {
 			C.windowSetInvisibleTitleBar(w.nsWindow, C.uint(macOptions.InvisibleTitleBarHeight))
+		}
+
+		// Apply size constraints after titlebar/toolbar configuration so AppKit
+		// does not adjust minSize/contentMinSize when attaching an NSToolbar.
+		if options.MinWidth != 0 || options.MinHeight != 0 {
+			w.setMinSize(options.MinWidth, options.MinHeight)
+		}
+		if options.MaxWidth != 0 || options.MaxHeight != 0 {
+			w.setMaxSize(options.MaxWidth, options.MaxHeight)
 		}
 
 		switch w.parent.options.StartState {

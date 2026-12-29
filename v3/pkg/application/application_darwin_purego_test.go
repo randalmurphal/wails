@@ -88,3 +88,29 @@ func TestMacosPuregoWindowForwardingRefcountRestoresFiltering(t *testing.T) {
 		t.Fatal("hasWindowListener returned false after explicit macosWebviewWindow.on")
 	}
 }
+
+func TestMacosPuregoProcessMessageSetsChildFrame(t *testing.T) {
+	drain := func() {
+		for {
+			select {
+			case <-windowMessageBuffer:
+			default:
+				return
+			}
+		}
+	}
+	drain()
+	t.Cleanup(drain)
+
+	processMessage(7, "wails:drag", "https://example.com", false)
+	childMsg := <-windowMessageBuffer
+	if !childMsg.childFrame || childMsg.originInfo == nil || childMsg.originInfo.IsMainFrame {
+		t.Fatalf("child message = %+v, want childFrame=true and IsMainFrame=false", childMsg)
+	}
+
+	processMessage(7, "wails:drag", "http://127.0.0.1:1234", true)
+	mainMsg := <-windowMessageBuffer
+	if mainMsg.childFrame || mainMsg.originInfo == nil || !mainMsg.originInfo.IsMainFrame {
+		t.Fatalf("main message = %+v, want childFrame=false and IsMainFrame=true", mainMsg)
+	}
+}
